@@ -1,62 +1,83 @@
-"""Lưu trữ: lịch sử các lượt đếm (xuất CSV) và ảnh chụp. Thư mục đích lấy từ app/config.py."""
+"""Lưu trữ nhật ký quyên góp: mỗi lượt một dòng JSON Lines (chỉ ghi thêm) + một ảnh chụp, và xuất CSV.
+
+    audit = AuditLog(session="20261129_083000")
+    light = audit.log(donation, slot)        # lưu ảnh + ghi nhật ký; trả bản Donation nhẹ (không giữ ảnh)
+    audit.error                              # lỗi ghi gần nhất (None = ổn)
+    audit.export_csv("quyen_gop.csv")        # đọc lại toàn bộ nhật ký, ghi ra CSV (Excel đọc được tiếng Việt)
+
+Thư mục và đường dẫn lấy từ app/config.py (AUDIT_LOG_PATH, SNAPSHOT_DIR, SNAPSHOT_*).
+Nhật ký KHÔNG bao giờ bị sửa hoặc xoá dòng cũ; sửa sai = ghi thêm dòng mới.
+"""
 from __future__ import annotations
 
+import csv
+import json
 import time
-from dataclasses import dataclass
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from app import config
+from app.core.aggregator import Donation
+
+CSV_FIELDS = ["session", "seq", "time", "label", "value", "confidence", "total_after", "review", "snapshot"]
 
 
-@dataclass(frozen=True)
-class SessionEntry:
-    time: str
-    n_notes: int
-    total: int
-    breakdown: str          # ví dụ "2x50000; 1x20000"
+class AuditLog:
+    def __init__(self, session: str) -> None:
+        self.session = session
+        self.error: str | None = None
 
+    def log(self, d: Donation, slot: np.ndarray | None = None) -> Donation:
+        """Lưu ảnh chụp + một dòng nhật ký cho lượt `d`. Lỗi ghi không làm dừng việc đếm (xem self.error)."""
+        self.error = None
+        name = self._save_snapshot(d, slot)
+        rec = dict(session=self.session, seq=d.seq,
+                   time=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(d.t)),
+                   label=d.label, value=d.value, confidence=round(d.confidence, 3),
+                   total_after=d.total_after, review=d.review, snapshot=name)
+        try:
+            config.AUDIT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with open(config.AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            self.error = f"nhật ký: {type(exc).__name__}: {exc}"
+        return replace(d, snapshot=None, snapshot_file=name)
 
-class SessionLog:
-    """Danh sách các lượt đã bấm 'Ghi nhận'."""
+    def export_csv(self, path: str | Path) -> str:
+        """Xuất toàn bộ nhật ký (mọi phiên) ra CSV. Ném OSError nếu chưa có nhật ký hoặc không ghi được."""
+        with open(config.AUDIT_LOG_PATH, encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:     # utf-8-sig: Excel đọc đúng tiếng Việt
+            writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+        return str(path)
 
-    def __init__(self) -> None:
-        self.entries: list[SessionEntry] = []
-
-    def add(self, total: int, counts: dict[int, int]) -> SessionEntry:
-        breakdown = "; ".join(f"{n}x{value}" for value, n in sorted(counts.items(), reverse=True))
-        entry = SessionEntry(time.strftime("%H:%M:%S"), sum(counts.values()), total, breakdown)
-        self.entries.append(entry)
-        return entry
-
-    def clear(self) -> None:
-        self.entries.clear()
-
-    @property
-    def grand_total(self) -> int:
-        return sum(e.total for e in self.entries)
-
-    def export_csv(self, path: str | Path | None = None) -> Path:
-        if path is None:
-            config.EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-            path = config.EXPORT_DIR / time.strftime("kiem_dem_%Y%m%d_%H%M%S.csv")
-        path = Path(path)
-        with open(path, "w", encoding="utf-8-sig", newline="") as f:   # utf-8-sig để Excel đọc đúng tiếng Việt
-            f.write("luot,thoi_gian,so_to,tong_tien,chi_tiet\n")
-            for i, e in enumerate(self.entries, 1):
-                f.write(f"{i},{e.time},{e.n_notes},{e.total},\"{e.breakdown}\"\n")
-            f.write(f",,,{self.grand_total},TONG CONG\n")
-        return path
-
-
-def save_snapshot(frame_bgr: np.ndarray) -> Path:
-    """Lưu khung hình hiện tại vào outputs/snapshots/ (đọc/ghi được cả đường dẫn có dấu)."""
-    config.SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
-    path = config.SNAPSHOT_DIR / time.strftime("snap_%Y%m%d_%H%M%S.jpg")
-    ok, buf = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
-    if not ok:
-        raise RuntimeError("Không mã hoá được ảnh")
-    buf.tofile(str(path))
-    return path
+    # ------------------------------------------------------------------ nội bộ
+    def _save_snapshot(self, d: Donation, slot: np.ndarray | None) -> str:
+        """Lưu ảnh chụp (vẽ khung tờ + số tiền, cắt quanh khe + tờ); trả tên file, '' nếu lỗi."""
+        if d.snapshot is None:
+            return ""
+        try:
+            img = d.snapshot.copy()
+            cv2.polylines(img, [np.round(d.corners).astype(np.int32)], True, (0, 255, 0), 3, cv2.LINE_AA)
+            if config.SNAPSHOT_CROP and slot is not None:
+                pts = np.vstack([d.corners, slot]).astype(np.int32)
+                x1, y1 = np.maximum(pts.min(axis=0) - config.SNAPSHOT_PAD_PX, 0)
+                x2, y2 = pts.max(axis=0) + config.SNAPSHOT_PAD_PX
+                img = img[y1:y2, x1:x2]
+            cv2.putText(img, f"#{d.seq} {d.value} VND  total {d.total_after}", (8, 24),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, config.SNAPSHOT_QUALITY])
+            if not ok:
+                return ""
+            config.SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+            name = f"{self.session}_{d.seq:05d}_{d.value}.jpg"
+            buf.tofile(str(config.SNAPSHOT_DIR / name))       # ghi được cả đường dẫn có dấu
+            return name
+        except Exception as exc:  # noqa: BLE001
+            self.error = f"ảnh chụp: {type(exc).__name__}: {exc}"
+            return ""

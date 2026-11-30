@@ -194,6 +194,7 @@ class ClassicNoteDetector:
         self._prev: list[_Track] = []
         self._shape: tuple[int, int] | None = None
         self._since_full = 0
+        self._skin: np.ndarray | None = None   # mặt nạ da của lần tìm toàn khung gần nhất
 
     # ------------------------------------------------------------------
     def detect(self, frame_bgr: np.ndarray) -> list[NoteDetection]:
@@ -236,9 +237,7 @@ class ClassicNoteDetector:
         tracks = self._dedupe(tracked)[: p.max_notes]
         self._prev = tracks
 
-        if work is None:                               # khung chỉ theo dõi: ảnh nhỏ rẻ tiền, chỉ để dò vùng da
-            work = cv2.resize(frame_bgr, (w, h), interpolation=cv2.INTER_LINEAR) if s < 1 else frame_bgr
-        skin = self._skin_mask(work)
+        skin = self._skin                              # dùng lại mặt nạ da của lần tìm toàn khung gần nhất (khỏi co ảnh + đổi màu mỗi khung)
         dets = [self._make_detection(t.quad, t.score, skin, w, h, s) for t in tracks]
         self.last_ms = (time.perf_counter() - t0) * 1000.0
         self.last_info = {"mode": "full" if run_full else "track", "n_tracked": len(tracks)}
@@ -458,7 +457,7 @@ class ClassicNoteDetector:
         p = self.p
         h, w = work.shape[:2]
         planes = self._planes(work)
-        skin = self._skin_mask(work)
+        skin = self._skin = self._skin_mask(work)
         tex = self._texture_map(planes[0])
         scored = []
 

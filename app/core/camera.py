@@ -51,7 +51,7 @@ class Camera:
         self._times: deque[float] = deque(maxlen=30)
         self.ended = False
         self.error: str | None = None
-        self.reconnects = 0 
+        self.reconnects = 0               # số lần đã tự nối lại webcam
 
     # ------------------------------------------------------------------
     def _open(self) -> cv2.VideoCapture:
@@ -106,8 +106,8 @@ class Camera:
                 if self.is_file and self.loop_video:
                     self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                     continue
-                if not self.is_file and self._reconnect():      # mới: webcam chập chờn -> nối lại, không dừng cả trạm
-                    continue                                    # mới                
+                if not self.is_file and self._reconnect():     # webcam chập chờn -> nối lại, không dừng cả trạm
+                    continue
                 self.ended = True
                 with self._cond:
                     self._cond.notify_all()
@@ -121,7 +121,8 @@ class Camera:
             if self.is_file:  # phát video theo tốc độ gốc
                 time.sleep(max(0.0, delay - (time.perf_counter() - t0)))
 
-    def _reconnect(self) -> bool:                                # mới
+    def _reconnect(self) -> bool:
+        """Webcam đứt/chập chờn: thử mở lại vài lần (trạm chạy suốt sự kiện, không được tự dừng)."""
         for _ in range(config.CAMERA_RECONNECT_TRIES):
             if self._stop.is_set():
                 return False

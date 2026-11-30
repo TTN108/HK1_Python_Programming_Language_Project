@@ -1,4 +1,4 @@
-"""Thanh điều khiển nguồn ảnh (dưới khung video): Bắt đầu/Dừng, Mở tệp, Chụp ảnh, chọn camera."""
+"""Thanh điều khiển nguồn ảnh (dưới khung video): Bắt đầu/Dừng, Mở tệp, chọn camera."""
 from __future__ import annotations
 
 from typing import Callable
@@ -23,12 +23,11 @@ def make_button(parent, text: str, command: Callable, kind: str = "neutral", wid
 
 
 class ControlBar(ctk.CTkFrame):
-    def __init__(self, parent, on_toggle: Callable, on_open: Callable, on_snapshot: Callable):
+    def __init__(self, parent, on_toggle: Callable, on_open: Callable):
         super().__init__(parent, fg_color="transparent")
         self._btn_toggle = make_button(self, texts.BTN_START, on_toggle, "primary", width=128)
         self._btn_toggle.pack(side="left", padx=(0, 8))
         make_button(self, texts.BTN_OPEN, on_open).pack(side="left", padx=4)
-        make_button(self, texts.BTN_SNAPSHOT, on_snapshot).pack(side="left", padx=4)
 
         self._cam = ctk.CTkOptionMenu(
             self, values=["0", "1", "2", "3"], width=64, height=34, font=theme.font(12),

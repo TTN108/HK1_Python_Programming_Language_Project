@@ -31,10 +31,8 @@ DANGER_HOVER = "#E85666"
 # Màu theo trạng thái của từng tờ (khớp với STATUS_* trong app/core/aggregator.py)
 STATUS_COLOR = {
     "stable": GOOD,
-    "manual": ACCENT,
     "uncertain": WARN,
     "warning": DANGER,
-    "not_money": MUTED,
 }
 
 # Màu gợi nhớ cho từng mệnh giá (đồng) — dùng cho thanh màu bên trái mỗi dòng

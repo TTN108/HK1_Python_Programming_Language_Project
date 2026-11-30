@@ -7,8 +7,7 @@ Hợp đồng:
               sharpness phương sai Laplacian của ảnh nắn phẳng (càng cao càng nét)
               area_ratio tỉ lệ diện tích tờ trong khung
               occlusion mức bị che ước lượng 0..1 (từ độ tin cậy góc + vùng da quanh tờ)
-              reasons   các lý do chất lượng: 'blur' | 'too_small' | 'occluded' | 'cut_by_edge'
-                        ('overlap' do pipeline gắn thêm khi hai tờ giao nhau)
+              reasons   các lý do chất lượng: 'blur' | 'too_small' | 'cut_by_edge'
               quality   0..1, dùng làm trọng số phiếu khi theo dõi
 """
 from __future__ import annotations
@@ -41,7 +40,7 @@ def warp_note(frame_bgr: np.ndarray, corners: np.ndarray, size: int = config.WAR
 
 def sharpness_of(image_bgr: np.ndarray) -> float:
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    return float(cv2.Laplacian(gray, cv2.CV_32F).var())
 
 
 def estimate_occlusion(det: NoteDetection) -> float:
@@ -67,8 +66,6 @@ def rectify(frame_bgr: np.ndarray, det: NoteDetection, size: int = config.WARP_S
         reasons.append("too_small")
     if sharp < config.MIN_SHARPNESS:
         reasons.append("blur")
-    if occlusion > config.MAX_OCCLUSION:
-        reasons.append("occluded")
 
     quality = (
         0.5 * float(np.clip(sharp / (3.0 * config.MIN_SHARPNESS), 0.0, 1.0))

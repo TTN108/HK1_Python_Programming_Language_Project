@@ -1,7 +1,7 @@
 """Toàn bộ hằng số & ngưỡng của ứng dụng nhận diện tiền VND, gộp trong một file.
 
 Các nhóm: đường dẫn & thư mục dữ liệu | camera | tốc độ xử lý | số tờ mỗi lượt | nắn phẳng & chất lượng khung |
-bộ phân loại (+ danh sách lớp CLASSES) | theo dõi & chống nhảy số | âm báo.
+bộ phân loại | theo dõi & chống nhảy số | âm báo | trạm quyên góp | tiết kiệm CPU.
 Ngưỡng là điểm khởi đầu, cần chỉnh lại bằng ảnh thật (tools/evaluate.py).
 """
 from __future__ import annotations
@@ -34,27 +34,26 @@ EXPORT_DIR = OUTPUT_DIR / "exports"
 # Camera
 # ----------------------------------------------------------------------------
 CAMERA_SOURCE = 0
-CAMERA_WIDTH = 1280
-CAMERA_HEIGHT = 720
-CAMERA_FPS = 10
-LOCK_EXPOSURE = True       # khoá phơi sáng / cân bằng trắng (tuỳ hệ điều hành, bật bằng --lock-exposure)
-FOCUS_VALUE = 30          # số = tắt autofocus và khoá nét ở giá trị này (tuỳ driver; None = để camera tự lấy nét)
-EXPOSURE_VALUE = -6       # số = tắt tự phơi sáng và đặt thời gian phơi sáng (DirectShow thường là số âm, vd -6)
+CAMERA_WIDTH = 1152          # 640x480 nhẹ hơn 1280x720 khoảng 3 lần ở mọi bước; máy mạnh có thể nâng lại
+CAMERA_HEIGHT = 862
+CAMERA_FPS = 30
+LOCK_EXPOSURE = False       # khoá phơi sáng / cân bằng trắng (tuỳ hệ điều hành, bật bằng --lock-exposure)
+FOCUS_VALUE = None          # số = tắt autofocus và khoá nét ở giá trị này (tuỳ driver; None = để camera tự lấy nét)
+EXPOSURE_VALUE = None       # số = tắt tự phơi sáng và đặt thời gian phơi sáng (DirectShow thường là số âm, vd -6)
 
 # ----------------------------------------------------------------------------
 # Tốc độ xử lý
 # ----------------------------------------------------------------------------
 DETECT_REFINE = True       # tinh chỉnh cạnh ở độ phân giải gốc (góc chính xác hơn, ít rung)
 DETECT_TEMPORAL = True     # theo dõi tờ giữa các khung (mượt, nhanh hơn)
-DETECT_FULL_EVERY = 3      # khi theo dõi: tìm thô toàn khung mỗi N khung (1 = mọi khung, chậm hơn)
-DETECT_WORK_WIDTH = 480     # bộ tìm tờ thu khung về rộng chừng này (640 chính xác hơn chút nhưng chậm hơn ~1,7 lần)
+DETECT_FULL_EVERY = 6      # khi theo dõi: tìm thô toàn khung mỗi N khung (số nhỏ = nhạy hơn với tờ mới nhưng chậm hơn)
+DETECT_WORK_WIDTH = 400     # bộ tìm tờ thu khung về rộng chừng này (số lớn chính xác hơn chút nhưng chậm hơn)
 CLASSIFY_EVERY = 2          # chỉ phân loại mỗi N khung (1 = mọi khung); khung bỏ qua vẫn theo dõi vị trí, chỉ không bỏ phiếu
-DETECT_EXTRA = 3            # bộ tìm đưa thêm chừng này ứng viên ngoài MAX_NOTES để bộ phân loại LỌC (vật nền bị loại, tờ thật ở lại)
+DETECT_EXTRA = 2            # bộ tìm đưa thêm chừng này ứng viên ngoài MAX_NOTES để bộ phân loại LỌC (vật nền bị loại, tờ thật ở lại)
 FAST_START_CLASSIFY = 3     # vật mới được phân loại MỌI khung cho tới khi đủ số lần này (hiện kết quả nhanh)
 
 # Lọc vật không phải tiền bằng bộ phân loại (nhận ra màu/hoa văn tiền thật tốt hơn hình học thuần tuý)
 HIDE_NOT_MONEY = True       # ẩn vật bị xác nhận "khong_phai_tien" (bật/tắt ngay trong giao diện)
-SHOW_NOT_MONEY = False      # False = không đưa tờ "không phải tiền" ra giao diện
 HIDE_NOT_MONEY_CONF = 0.80  # độ tin cậy tối thiểu của kết luận "không phải tiền" để được tính là chắc chắn
 NOT_MONEY_CONFIRM = 2       # số lần phân loại liên tiếp chắc chắn là "không phải tiền" mới ẩn (tránh ẩn nhầm tờ thật vì một khung xấu)
 REJECT_RECHECK = 4          # vật đã ẩn chỉ được kiểm tra lại mỗi N lượt phân loại (đỡ tốn thời gian)
@@ -62,19 +61,17 @@ REJECT_RECHECK = 4          # vật đã ẩn chỉ được kiểm tra lại m�
 # ----------------------------------------------------------------------------
 # Số tờ mỗi lượt
 # ----------------------------------------------------------------------------
-MAX_NOTES = 5
+MAX_NOTES = 5               # kiosk: thường chỉ một tờ mỗi lần; ít ứng viên = bộ tìm và bộ phân loại nhẹ hơn
 
 # ----------------------------------------------------------------------------
 # Nắn phẳng & chất lượng khung
 # ----------------------------------------------------------------------------
 MIN_AREA_RATIO = 0      # tờ chiếm ít hơn tỉ lệ này của khung -> "too_small" (không phân loại)
-MIN_SHARPNESS = 20.0        # phương sai Laplacian của ảnh nắn phẳng; thấp hơn -> "blur"
-MAX_OCCLUSION = 20       # mức bị che ước lượng; cao hơn -> "occluded"
+MIN_SHARPNESS = 10.0        # phương sai Laplacian của ảnh nắn phẳng; thấp hơn -> "blur"
 EDGE_MARGIN_PX = 0          # góc cách mép khung ít hơn số này -> "cut_by_edge"
-OVERLAP_RATIO = 0.60        # hai tờ giao nhau quá tỉ lệ này (so với tờ nhỏ hơn) -> "overlap"
 
 # Các lý do chất lượng, chia hai nhóm:
-WARNING_REASONS = ("cut_by_edge", "occluded")   # cảnh báo: chặn xác nhận, không cộng tiền
+WARNING_REASONS = ("cut_by_edge",)   # cảnh báo: chặn xác nhận, không cộng tiền
 NO_VOTE_REASONS = WARNING_REASONS + ("blur", "too_small")  # khung có lý do này không được bỏ phiếu
 
 # ----------------------------------------------------------------------------
@@ -86,7 +83,7 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 
 NOT_MONEY_CLASS = "khong_phai_tien"
 CONF_THRESHOLD = 0.70           # dưới ngưỡng -> status "uncertain" (tham số --conf)
-USE_TTA = True                  # chạy thêm lượt xoay 180° cho tờ kém chắc chắn
+USE_TTA = False                 # chạy thêm lượt xoay 180° cho tờ kém chắc chắn
 TTA_SKIP_CONF = 0.90            # kết quả đầu >= ngưỡng này thì bỏ qua lượt xoay (nhanh gần gấp đôi)
 ONNX_THREADS = max(1, min(4, (os.cpu_count() or 4) // 2))   # chừa nhân CPU cho camera/giao diện/bộ tìm tờ; 0 = mặc định của onnxruntime
 
@@ -119,14 +116,6 @@ def classes_for_model(model_path: Path | str | None = None) -> tuple[list[str], 
     return sorted(str(d) for d in DEFAULT_DENOMINATIONS) + [NOT_MONEY_CLASS], "default"
 
 
-def load_classes() -> list[str]:
-    """Danh sách lớp của mô hình mặc định (dùng cho ô chọn mệnh giá tay; chỉ tập lớp quan trọng, không phải thứ tự)."""
-    return classes_for_model(CLASSIFIER_PATH)[0]
-
-
-CLASSES = load_classes()
-
-
 def class_to_value(name: str) -> int:
     """Tên lớp -> số tiền (đồng). Lớp không phải tiền = 0.
 
@@ -148,12 +137,9 @@ MAX_MISSED_FRAMES = 8       # mất tờ tạm thời tới số khung này vẫ
 TRACK_MIN_IOU = 0.20        # ghép track theo IoU tối thiểu
 TRACK_MAX_CENTER_DIST = 0.60  # hoặc khoảng cách tâm tối đa (tỉ lệ so với cạnh dài của tờ)
 VOTE_WEIGHT_MIN = 0.20      # trọng số phiếu thấp nhất
-TOTAL_STABLE_FRAMES = 12    # tổng giữ nguyên số khung này -> "đã ổn định"
-RELEASE_FRAMES = 15         # không thấy tờ nào số khung này -> được ghi lượt mới
-NEW_TRACK_MIN_AGE = 10      # tờ mới phải sống số khung này mới tính là "tập tờ đã đổi"
 LOCK_RATIO = 0.80           # đồng thuận ≥ mức này thì khoá nhãn của tờ trong cả lượt
-MAX_MISSED_LOCKED = 90  # tờ đã khoá mất tạm thời tới số khung này vẫn giữ (còn tờ chưa khoá vẫn dùng MAX_MISSED_FRAMES)
-ROT_SKIP_DEG = 12.0              # tờ xoay quá số độ này giữa 2 khung -> khung đó không bỏ phiếu
+MAX_MISSED_LOCKED = 70  # tờ đã khoá mất tạm thời tới số khung này vẫn giữ (còn tờ chưa khoá vẫn dùng MAX_MISSED_FRAMES)
+ROT_SKIP_DEG = 90.0              # tờ xoay quá số độ này giữa 2 khung -> khung đó không bỏ phiếu
 LOCK_OVERRIDE_VOTES = 12         # cần chừng này phiếu LIÊN TIẾP nhãn khác mới đổi nhãn đã khoá
 TRACK_MAX_CENTER_DIST_LOST = 1.2 # tờ đã khoá đang mất tạm thời: ghép lại rộng hơn (bình thường 0.60)
 
@@ -162,10 +148,10 @@ TRACK_MAX_CENTER_DIST_LOST = 1.2 # tờ đã khoá đang mất tạm thời: gh�
 # ----------------------------------------------------------------------------
 SOUND_ENABLED = True
 
+
 # ----------------------------------------------------------------------------
-# Trạm quyên góp (Hướng 3)                                                      # mới
+# Trạm quyên góp (Hướng 3)
 # ----------------------------------------------------------------------------
-KIOSK_MODE = True            # True: chỉ cộng tiền khi tờ vào khe; False: đếm tờ đang trong khung như cũ
 SLOT_MODE = "drop"           # "drop": tờ biến mất ngay tại khe = rơi xuống thùng | "tray": tờ nằm trong vùng khay đủ lâu
 SLOT_MARGIN_PX = 20          # tâm tờ cách vùng khe tối đa chừng này px vẫn tính là "trong khe"
 SLOT_MIN_AGE = 6             # tờ phải được theo dõi ít nhất chừng này khung (loại vật lướt qua)
@@ -178,3 +164,18 @@ AUDIT_LOG_PATH = OUTPUT_DIR / "nhat_ky_quyen_gop.jsonl"
 DASHBOARD_RECENT = 10        # số lượt gần nhất đưa vào engine.dashboard()
 CAMERA_RECONNECT_TRIES = 10  # webcam đứt: thử nối lại chừng này lần
 CAMERA_RECONNECT_WAIT = 1.0  # giây giữa hai lần thử
+
+# ----------------------------------------------------------------------------
+# Tiết kiệm CPU (máy yếu)
+# ----------------------------------------------------------------------------
+DETECT_N_THRESHOLDS = 4      # số ngưỡng nhị phân mỗi kênh của bộ tìm (mặc định của bộ tìm là 6)
+IDLE_DETECT_EVERY = 10       # đang rảnh + cảnh không đổi: bộ tìm chỉ chạy mỗi N khung
+GATE_STEP = 4                # cổng chuyển động: lấy mẫu thưa mỗi N điểm ảnh
+GATE_DIFF = 18               # chênh sáng (0-255) tính là "đổi"
+GATE_AREA = 0.004            # tỉ lệ điểm đổi tối thiểu để báo "có chuyển động"
+GATE_ALPHA = 0.05            # tốc độ nền trôi theo ánh sáng
+SETTLE_STREAK = 4            # nhãn chắc chắn liên tiếp chừng này lần -> chỉ kiểm tra lại thưa
+SETTLE_CONF = 0.90           # độ tin cậy tối thiểu để tính là "chắc chắn"
+SETTLE_RECHECK = 4           # (đã chắc) kiểm tra lại mỗi N lượt phân loại
+VERDICT_GAP = 3              # vật vắng mặt quá chừng này khung thì coi là vật khác
+UI_MAX_FPS = 20              # chỉ VẼ video tối đa chừng này lần/giây (thấp hơn = nhẹ hơn cho máy yếu)

@@ -29,5 +29,5 @@ class Header(ctk.CTkFrame):
         if detail:
             self._badge.configure(text=f"{text}: {detail[:70]}")
 
-    def set_fps(self, fps: float) -> None:
-        self._fps.configure(text=f"{fps:0.0f} FPS" if fps else "")
+    def set_fps(self, fps: float, cam_fps: float = 0.0) -> None:
+        self._fps.configure(text=f"{fps:0.0f} FPS xử lý · camera {cam_fps:0.0f}" if fps else "")

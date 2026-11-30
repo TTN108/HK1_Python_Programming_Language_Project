@@ -1,4 +1,4 @@
-"""Cửa sổ chính: ghép các widget lại và nối với Engine / Speaker / SessionLog.
+"""Cửa sổ chính: ghép các widget lại và nối với Engine / Speaker.
 
 Muốn THÊM/BỚT/ĐỔI VỊ TRÍ một khối giao diện -> sửa hàm _build_layout() ở đây.
 Muốn đổi NỘI DUNG một khối -> sửa file tương ứng trong app/ui/widgets/.
@@ -6,53 +6,50 @@ Logic xử lý ảnh không nằm ở đây (xem app/core/ và app/engine.py).
 """
 from __future__ import annotations
 
-from collections import Counter
-from pathlib import Path
+import time
 
 import customtkinter as ctk
-import cv2
 import numpy as np
-import time   
 
 from app import config
 from app.core import model_registry
-from app.core.aggregator import COUNTED
 from app.engine import Engine
 from app.services.speech import Speaker
-from app.services.storage import SessionLog, save_snapshot
 from app.ui import texts, theme
-from app.ui.overlay import draw_slot, draw_tracks 
+from app.ui.overlay import draw_slot, draw_tracks
 from app.ui.widgets.action_bar import ActionBar
 from app.ui.widgets.control_bar import ControlBar
+from app.ui.widgets.dashboard_window import DashboardWindow
 from app.ui.widgets.header import Header
 from app.ui.widgets.note_list import NoteList
 from app.ui.widgets.settings_panel import SettingsPanel
 from app.ui.widgets.status_bar import StatusBar
 from app.ui.widgets.total_card import TotalCard
 from app.ui.widgets.video_panel import VideoPanel
-from app.ui.widgets.dashboard_window import DashboardWindow
 
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-TICK_MS = 33          # ~30 lần/giây cập nhật giao diện
+TICK_MS = 33                         # ~30 lần/giây kiểm tra có khung mới
+UI_PERIOD = 1.0 / config.UI_MAX_FPS  # nhưng chỉ VẼ video tối đa UI_MAX_FPS lần/giây (vẽ Tk là phần tốn nhất)
+STAT_PERIOD = 0.5                    # FPS / thời gian từng bước cập nhật 2 lần/giây
 SLOT_POINTS = 4
 
+
 class App(ctk.CTk):
-    def __init__(self, engine: Engine, speaker: Speaker, session: SessionLog,
-                 auto_source: str | None = None):
+    def __init__(self, engine: Engine, speaker: Speaker, auto_source: str | None = None):
         theme.apply_global_theme()
         super().__init__()
-        self.engine, self.speaker, self.session = engine, speaker, session
+        self.engine, self.speaker = engine, speaker
         self._last_state = None
         self._last_id = -1
+        self._last_draw = 0.0
+        self._last_stat = 0.0
         self._running_ui = False
-
-        self._picking = False                          # mới: đang chọn vùng khe
-        self._need_slot = False                        # mới: vừa mở nguồn mà chưa có khe -> tự vào chế độ chọn
-        self._pick_pts: list[tuple[int, int]] = []     # mới: điểm đã bấm (toạ độ khung gốc)
-        self._slot_wh: tuple[int, int] | None = None   # mới: kích thước khung lúc chọn khe
-        self._size_warned = False                      # mới
-        self._dash: DashboardWindow | None = None      # mới
-        self._dash_poll = 0.0                          # mới
+        self._picking = False                          # đang chọn vùng khe
+        self._need_slot = False                        # vừa mở nguồn mà chưa có khe -> tự vào chế độ chọn
+        self._pick_pts: list[tuple[int, int]] = []     # điểm đã bấm (toạ độ khung gốc)
+        self._slot_wh: tuple[int, int] | None = None   # kích thước khung lúc chọn khe
+        self._size_warned = False
+        self._dash: DashboardWindow | None = None
+        self._dash_poll = 0.0
 
         self.title(texts.WINDOW_TITLE)
         self.geometry(theme.WINDOW_SIZE)
@@ -84,10 +81,9 @@ class App(ctk.CTk):
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
         left.grid_columnconfigure(0, weight=1)
         left.grid_rowconfigure(0, weight=1)
-        self.video = VideoPanel(left, on_click=self._on_video_click, on_undo=self._undo_pick)   # đổi
+        self.video = VideoPanel(left, on_click=self._on_video_click, on_undo=self._undo_pick)
         self.video.grid(row=0, column=0, sticky="nsew", padx=14, pady=(14, 10))
-        self.controls = ControlBar(left, on_toggle=self._toggle, on_open=self._open_file,
-                                   on_snapshot=self._snapshot)
+        self.controls = ControlBar(left, on_toggle=self._toggle, on_open=self._open_file)
         self.controls.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 14))
 
         # --- cột phải: kết quả ----------------------------------------------------
@@ -99,7 +95,7 @@ class App(ctk.CTk):
 
         self.total_card = TotalCard(right)
         self.total_card.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 10))
-        self.note_list = NoteList(right, on_manual=self.engine.set_manual)
+        self.note_list = NoteList(right)
         self.note_list.grid(row=1, column=0, sticky="nsew", padx=10)
         conf = self.engine.classifier.conf_threshold if self.engine.classifier else config.CONF_THRESHOLD
         self.settings = SettingsPanel(right, conf=conf, sound=self.speaker.enabled, tta=config.USE_TTA,
@@ -110,9 +106,8 @@ class App(ctk.CTk):
                                       on_model=self._switch_model,
                                       hide=config.HIDE_NOT_MONEY, on_hide=self.engine.set_hide_not_money)
         self.settings.grid(row=2, column=0, sticky="ew", padx=14, pady=(8, 8))
-        self.actions = ActionBar(right, on_commit=self._commit, on_reset=self._reset, on_export=self._export,
-                                 on_slot=self._begin_pick, on_dashboard=self._open_dashboard,
-                                 kiosk=config.KIOSK_MODE)                                         # đổi
+        self.actions = ActionBar(right, on_slot=self._begin_pick, on_dashboard=self._open_dashboard,
+                                 on_reset=self._reset, on_export=self._export)
         self.actions.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 14))
 
         self.status = StatusBar(self)
@@ -156,27 +151,39 @@ class App(ctk.CTk):
 
     # ------------------------------------------------------------------ vòng lặp cập nhật giao diện
     def _tick(self) -> None:
+        now = time.perf_counter()
         out = self.engine.latest()
-        if out.state is not self._last_state or out.frame_id != self._last_id:
-            self._last_state, self._last_id = out.state, out.frame_id
-            if out.frame is not None:
-                self._watch_slot(out.frame)                                     # mới
-                self.video.show(self._render(out)) 
-            self.total_card.update_state(out.state, self.engine.slot_ready) 
+        if out.frame_id != self._last_id or out.state is not self._last_state:
+            self._last_id, self._last_state = out.frame_id, out.state
+            if out.frame is not None and now - self._last_draw >= UI_PERIOD:   # giới hạn tần suất VẼ video
+                self._last_draw = now
+                self._watch_slot(out.frame)
+                self._render(out.frame, out.state)
+            self.total_card.update_state(out.state, self.engine.slot_ready)
             self.note_list.update_state(out.state)
-            self.header.set_fps(out.fps)
-            self.status.set_timings(out.timings)
+            if now - self._last_stat >= STAT_PERIOD:
+                self._last_stat = now
+                self.header.set_fps(out.fps, out.timings.get("cam_fps", 0.0))
+                self.status.set_timings(out.timings)
 
-        for event in self.engine.pop_events():          # tổng vừa ổn định -> đọc to đúng một lần
-            self.speaker.say_total(event.total, event.n_notes)
-            
-        for d in self.engine.pop_donations():           # mới: tờ vừa vào khe
+        for d in self.engine.pop_donations():               # tờ vừa vào khe
             self._on_donation(d)
-        self._poll_dashboard()                          # mới
-        
+        self._poll_dashboard()
+
         if out.ended and not self.engine.running and self._running_ui:
             self._finish_source(out.message)
         self.after(TICK_MS, self._tick)
+
+    def _render(self, frame: np.ndarray, state) -> None:
+        """Co khung trước, vẽ lớp phủ lên ảnh đã co (nhỏ hơn nhiều so với vẽ lên khung gốc), rồi hiển thị."""
+        img, s = self.video.fit(frame)
+        draw_tracks(img, state, s)
+        slot = self.engine.slot
+        if slot is not None:
+            draw_slot(img, slot * s, locked=True)
+        elif self._pick_pts:
+            draw_slot(img, np.asarray(self._pick_pts, np.float32) * s, locked=False)
+        self.video.show(img)
 
     # ------------------------------------------------------------------ nguồn ảnh
     def _toggle(self) -> None:
@@ -193,7 +200,7 @@ class App(ctk.CTk):
             self.status.flash(str(exc), theme.DANGER)
             return
         self._set_running(True)
-        self._need_slot = config.KIOSK_MODE             # mới
+        self._need_slot = True                              # chưa có khe thì tự vào chế độ chọn khe
 
     def _stop_source(self) -> None:
         self.engine.stop()
@@ -212,80 +219,11 @@ class App(ctk.CTk):
     def _open_file(self) -> None:
         from tkinter import filedialog
         path = filedialog.askopenfilename(
-            title="Chọn ảnh hoặc video",
-            filetypes=[("Ảnh / video", "*.jpg *.jpeg *.png *.bmp *.webp *.mp4 *.avi *.mov *.mkv"),
-                       ("Tất cả", "*.*")])
-        if not path:
-            return
-        if Path(path).suffix.lower() in IMAGE_EXTS:
-            img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)   # đọc được đường dẫn có dấu
-            if img is None:
-                self.status.flash("Không đọc được ảnh này", theme.DANGER)
-                return
-            try:
-                self.engine.start_image(img)
-            except RuntimeError as exc:
-                self.status.flash(str(exc), theme.DANGER)
-                return
-            self._set_running(True)
-        else:
+            title="Chọn video", filetypes=[("Video", "*.mp4 *.avi *.mov *.mkv"), ("Tất cả", "*.*")])
+        if path:
             self._start_source(path)
 
-    def _snapshot(self) -> None:
-        out = self.engine.latest()
-        if out.frame is None:
-            self.status.flash("Chưa có khung hình để chụp", theme.WARN)
-            return
-        try:
-            path = save_snapshot(draw_tracks(out.frame, out.state))
-        except Exception as exc:  # noqa: BLE001
-            self.status.flash(f"Không lưu được ảnh: {exc}", theme.DANGER)
-            return
-        self.status.flash(f"Đã lưu ảnh: {path}", theme.GOOD)
-
-    # ------------------------------------------------------------------ thao tác trên kết quả
-    def _commit(self) -> None:
-        state = self.engine.latest().state
-        counts = Counter(v.value for v in state.tracks if v.status in COUNTED)
-        if not counts:
-            self.status.flash("Chưa có tờ nào được xác nhận để ghi nhận", theme.WARN)
-            return
-        entry = self.session.add(state.total, dict(counts))
-        self._refresh_session()
-        self.status.flash(f"Đã ghi nhận lượt #{len(self.session.entries)}: "
-                          f"{texts.fmt_vnd(entry.total)} ({entry.n_notes} tờ)", theme.GOOD)
-
-    def _reset(self) -> None:
-        self.engine.reset()
-        self.status.flash(texts.RESET_DONE if config.KIOSK_MODE else "Đã làm lại lượt đếm", theme.MUTED)   # đổi
-
-    def _export(self) -> None:
-        if not self.session.entries:
-            self.status.flash("Chưa có lượt nào để xuất — hãy bấm Ghi nhận lượt trước", theme.WARN)
-            return
-        from tkinter import filedialog
-        config.EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-        path = filedialog.asksaveasfilename(
-            title="Xuất lịch sử", initialdir=str(config.EXPORT_DIR), defaultextension=".csv",
-            initialfile="kiem_dem.csv", filetypes=[("CSV", "*.csv")])
-        if not path:
-            return
-        self.status.flash(f"Đã xuất: {self.session.export_csv(path)}", theme.GOOD)
-
-    def _refresh_session(self) -> None:
-        self.status.set_session(len(self.session.entries), texts.fmt_vnd(self.session.grand_total))
-
-    def _set_sound(self, enabled: bool) -> None:
-        self.speaker.enabled = enabled
-
-    # ------------------------------------------------------------------ trạm quyên góp (mới)
-    def _render(self, out) -> np.ndarray:
-        img = draw_tracks(out.frame, out.state)
-        slot = self.engine.slot
-        if slot is not None:
-            return draw_slot(img, slot, locked=True)
-        return draw_slot(img, self._pick_pts, locked=False)
-
+    # ------------------------------------------------------------------ khe quyên góp
     def _watch_slot(self, frame: np.ndarray) -> None:
         """Mở nguồn mà chưa có khe -> tự vào chế độ chọn; cảnh báo nếu độ phân giải đổi sau khi chọn."""
         if self._need_slot and not self.engine.slot_ready:
@@ -337,15 +275,10 @@ class App(ctk.CTk):
         self.status.flash(texts.SLOT_LOCKED, theme.GOOD, 6.0)
 
     def _on_donation(self, d) -> None:
-        """Một lượt quyên góp mới: lịch sử phiên, âm thanh cảm ơn, thông báo, biểu ngữ trên Dashboard."""
+        """Một lượt quyên góp mới: âm thanh cảm ơn, thông báo, biểu ngữ trên Dashboard."""
+        self.status.set_session(d.seq, texts.fmt_vnd(d.total_after))
         if d.value > 0:
-            self.session.add(d.value, {d.value: 1})
-            self._refresh_session()
-            say = getattr(self.speaker, "say_thanks", None)
-            if say is not None:
-                say(d.value, d.total_after)
-            else:
-                self.speaker.say_total(d.value, 1)       # tạm: speech.py chưa có say_thanks
+            self.speaker.say_thanks(d.value, d.total_after)
             self.status.flash(texts.DONATION_FLASH.format(seq=d.seq, value=texts.fmt_vnd(d.value),
                                                           total=texts.fmt_vnd(d.total_after)), theme.GOOD, 5.0)
         else:
@@ -368,6 +301,30 @@ class App(ctk.CTk):
             self._dash_poll = now
             self._dash.update_data(self.engine.dashboard())
 
+    # ------------------------------------------------------------------ thao tác
+    def _reset(self) -> None:
+        self.engine.reset()
+        self.status.flash(texts.RESET_DONE, theme.MUTED)
+
+    def _export(self) -> None:
+        if not config.AUDIT_LOG_PATH.exists():
+            self.status.flash(texts.EXPORT_EMPTY, theme.WARN)
+            return
+        from tkinter import filedialog
+        config.EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        path = filedialog.asksaveasfilename(
+            title="Xuất nhật ký quyên góp", initialdir=str(config.EXPORT_DIR), defaultextension=".csv",
+            initialfile="quyen_gop.csv", filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        try:
+            self.status.flash(f"Đã xuất: {self.engine.export_csv(path)}", theme.GOOD)
+        except OSError as exc:
+            self.status.flash(f"Không xuất được: {exc}", theme.DANGER)
+
+    def _set_sound(self, enabled: bool) -> None:
+        self.speaker.enabled = enabled
+
     # ------------------------------------------------------------------ đóng cửa sổ
     def _on_close(self) -> None:
         self.engine.stop()
@@ -378,5 +335,4 @@ class App(ctk.CTk):
 def run(source: str | None = None, sound: bool = True) -> None:
     engine = Engine()
     speaker = Speaker(enabled=sound and config.SOUND_ENABLED)
-    session = SessionLog()
-    App(engine, speaker, session, auto_source=source).mainloop()
+    App(engine, speaker, auto_source=source).mainloop()
