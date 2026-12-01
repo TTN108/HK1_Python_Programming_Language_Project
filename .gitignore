@@ -18,6 +18,7 @@ logs/
 __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
+.pytest_cache/
 
 # Kết quả chạy ứng dụng (ảnh chụp, file xuất)
 outputs/*

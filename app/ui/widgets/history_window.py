@@ -107,20 +107,32 @@ class HistoryWindow(ctk.CTkToplevel):
 
     # ------------------------------------------------------------------ dữ liệu
     def reload(self) -> None:
-        """Đọc lại nhật ký và áp bộ lọc ngày / ca."""
+        """Đọc lại nhật ký và áp bộ lọc ngày / ca, giữ nguyên dòng đang chọn nếu còn."""
+        sel = self._tree.selection()
+        prev_row = self._rows.get(sel[0]) if sel else None
+        prev_key = (prev_row.get("session"), prev_row.get("turn"), prev_row.get("rev")) if prev_row else None
+
         rows = AuditLog.filter_rows(AuditLog.load(), self._date.get(), self._ca.get())
         self._tree.delete(*self._tree.get_children())
         self._rows.clear()
+        match_iid = None
         for r in reversed(rows):                                  # mới nhất ở trên
             iid = self._tree.insert("", "end", values=self._values(r), tags=("review",) if r.get("review") else ())
             self._rows[iid] = r
+            if prev_key is not None and (r.get("session"), r.get("turn"), r.get("rev")) == prev_key:
+                match_iid = iid
         summary = AuditLog.summary(rows)
         n = sum(s["turns"] for s in summary.values())
         total = sum(s["total"] for s in summary.values())
         self._summary.configure(text=texts.HIST_SUMMARY.format(n=n, total=texts.fmt_vnd(total)) if rows
                                 else texts.HIST_EMPTY)
-        self._detail.configure(text="")
-        self._show_message(texts.HIST_PICK)
+        if match_iid is not None:
+            self._tree.selection_set(match_iid)
+            self._tree.see(match_iid)
+            self._on_select()
+        else:
+            self._detail.configure(text="")
+            self._show_message(texts.HIST_PICK)
 
     @staticmethod
     def _values(r: dict) -> tuple:

@@ -33,6 +33,10 @@ class AuditLog:
     def __init__(self, session: str) -> None:
         self.session = session
         self.error: str | None = None
+        self._db = None
+        self._db_session_id: int | None = None
+        self._db_batch_ids: dict[int, int] = {}
+        self._db_last_ca: str = ""
 
     # ------------------------------------------------------------------ ghi
     def log(self, turn: Turn, ca: str = "") -> Turn:
@@ -49,6 +53,7 @@ class AuditLog:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError as exc:
             self.error = f"nhật ký: {type(exc).__name__}: {exc}"
+        self._mirror_sqlite(turn, ca, name)
         return replace(turn, snapshot=None, snapshot_file=name)
 
     # ------------------------------------------------------------------ đọc / tổng hợp
@@ -124,7 +129,129 @@ class AuditLog:
                 w.writerow([ca, s["turns"], s["total"], detail])
         return str(path)
 
+    def export_excel(self, path: str | Path) -> str:
+        """Xuất báo cáo Excel (.xlsx) 2 sheet ('Tổng hợp' & 'Chi tiết') theo chuẩn TV4."""
+        if not config.AUDIT_LOG_PATH.exists():
+            raise FileNotFoundError("Chưa có nhật ký")
+        try:
+            from openpyxl import Workbook
+            from openpyxl.styles import Alignment, Font, PatternFill
+        except ImportError as exc:
+            raise RuntimeError("Thiếu thư viện openpyxl. Chạy: pip install openpyxl") from exc
+
+        rows = self.load()
+        latest_rows = self.latest(rows)
+        by_ca = self.summary(rows)
+
+        wb = Workbook()
+        header_font = Font(bold=True, color="FFFFFF")
+        header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+        bold_font = Font(bold=True)
+
+        # --- Sheet 1: Tổng hợp ---
+        ws_sum = wb.active
+        ws_sum.title = "Tổng hợp"
+        ws_sum.append(["Mệnh giá (VND)", "Số tờ", "Thành tiền (VND)"])
+        for cell in ws_sum[1]:
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center")
+
+        counts = {d: 0 for d in config.DEFAULT_DENOMINATIONS}
+        for r in latest_rows:
+            for n in r.get("notes", []):
+                val = int(n.get("value", 0) or 0)
+                if val > 0:
+                    counts[val] = counts.get(val, 0) + 1
+        grand_notes = sum(counts.values())
+        grand_total = sum(d * c for d, c in counts.items())
+
+        for denom in sorted(counts):
+            c = counts[denom]
+            ws_sum.append([denom, c, denom * c])
+        ws_sum.append(["TỔNG CỘNG", grand_notes, grand_total])
+        for cell in ws_sum[ws_sum.max_row]:
+            cell.font = bold_font
+        for row in ws_sum.iter_rows(min_row=2, max_row=ws_sum.max_row):
+            if isinstance(row[0].value, int):
+                row[0].number_format = "#,##0"
+            row[2].number_format = "#,##0"
+
+        ws_sum.append([])
+        ca_header_row = ws_sum.max_row + 1
+        ws_sum.append(["TỔNG THEO CA", "Số lượt", "Tổng tiền (VND)", "Chi tiết"])
+        for cell in ws_sum[ca_header_row]:
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center")
+        for ca, s in by_ca.items():
+            detail = "; ".join(f"{c}x{v}" for v, c in sorted(s["by_value"].items(), reverse=True))
+            ws_sum.append([ca, s["turns"], s["total"], detail])
+            ws_sum.cell(row=ws_sum.max_row, column=3).number_format = "#,##0"
+
+        for col, width in (("A", 24), ("B", 14), ("C", 22), ("D", 38)):
+            ws_sum.column_dimensions[col].width = width
+
+        # --- Sheet 2: Chi tiết ---
+        ws_det = wb.create_sheet(title="Chi tiết")
+        ws_det.append(["Phiên", "Lượt", "Bản", "Thời điểm", "Ca", "Số tờ", "Tổng tiền (VND)", "Chi tiết", "Cần kiểm tra", "Ảnh lưu vết"])
+        for cell in ws_det[1]:
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center")
+        for r in latest_rows:
+            notes = r.get("notes", [])
+            ws_det.append([
+                r.get("session", ""),
+                r.get("turn", 0),
+                r.get("rev", 1),
+                r.get("time", ""),
+                r.get("ca") or NO_CA,
+                len(notes),
+                int(r.get("total", 0)),
+                self.breakdown(notes),
+                "Có" if r.get("review") else "Không",
+                r.get("snapshot", ""),
+            ])
+            ws_det.cell(row=ws_det.max_row, column=7).number_format = "#,##0"
+        for col, width in (("A", 18), ("B", 8), ("C", 8), ("D", 20), ("E", 18), ("F", 10), ("G", 18), ("H", 26), ("I", 14), ("J", 34)):
+            ws_det.column_dimensions[col].width = width
+
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        wb.save(str(out))
+        return str(out)
+
     # ------------------------------------------------------------------ nội bộ
+    def _mirror_sqlite(self, turn: Turn, ca: str, snapshot_name: str) -> None:
+        """Ghi song song vào SQLite của TV4 (best-effort, lỗi không làm gián đoạn việc đếm)."""
+        try:
+            from src.storage.sqlite_db import StorageDB
+            from src.storage.totals import NoteRecord
+
+            if self._db is None:
+                self._db = StorageDB(str(config.DB_PATH))
+                self._db_session_id = self._db.create_session(note=f"Ca: {ca or NO_CA}")
+                self._db_last_ca = ca
+            elif ca and ca != self._db_last_ca and self._db_session_id is not None:
+                self._db.update_session_note(self._db_session_id, f"Ca: {ca}")
+                self._db_last_ca = ca
+
+            if turn.turn in self._db_batch_ids:
+                self._db.delete_batch(self._db_batch_ids[turn.turn])
+
+            records = [
+                NoteRecord(
+                    denomination=str(n.value) if n.value > 0 else "không chắc chắn",
+                    confidence=float(n.confidence),
+                    bbox=n.corners.round().astype(int).tolist() if n.corners is not None else None,
+                )
+                for n in turn.notes
+            ]
+            batch_id, _ = self._db.save_batch(self._db_session_id, records, image_path=snapshot_name)
+            self._db_batch_ids[turn.turn] = batch_id
+        except Exception:  # noqa: BLE001
+            pass
     def _save_snapshot(self, turn: Turn) -> str:
         """Lưu ảnh nguyên khung (thấy cả tay và các tờ), vẽ khung từng tờ + mệnh giá; trả tên file, '' nếu lỗi."""
         if turn.snapshot is None:

@@ -16,7 +16,7 @@ from app.core import model_registry
 from app.engine import Engine
 from app.services.speech import Speaker
 from app.ui import texts, theme
-from app.ui.overlay import draw_tracks
+from app.ui.overlay import draw_roi, draw_tracks
 from app.ui.widgets.action_bar import ActionBar
 from app.ui.widgets.control_bar import ControlBar
 from app.ui.widgets.header import Header
@@ -88,11 +88,11 @@ class App(ctk.CTk):
         right.grid_rowconfigure(1, weight=1)
 
         self.total_card = TotalCard(right)
-        self.total_card.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 10))
+        self.total_card.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 6))
         self.note_list = NoteList(right)
         self.note_list.grid(row=1, column=0, sticky="nsew", padx=10)
         self.shift = ShiftBox(right, on_change=self.engine.set_ca)
-        self.shift.grid(row=2, column=0, sticky="ew", padx=14, pady=(8, 0))
+        self.shift.grid(row=2, column=0, sticky="ew", padx=14, pady=(6, 0))
         conf = self.engine.classifier.conf_threshold if self.engine.classifier else config.CONF_THRESHOLD
         self.settings = SettingsPanel(right, conf=conf, sound=self.speaker.enabled, tta=config.USE_TTA,
                                       on_conf=self.engine.set_conf_threshold,
@@ -100,10 +100,11 @@ class App(ctk.CTk):
                                       model_names=[m.name for m in self.engine.models],
                                       model_current=self.engine.classifier.name if self.engine.classifier else None,
                                       on_model=self._switch_model,
-                                      hide=config.HIDE_NOT_MONEY, on_hide=self.engine.set_hide_not_money)
-        self.settings.grid(row=3, column=0, sticky="ew", padx=14, pady=(8, 8))
+                                      hide=config.HIDE_NOT_MONEY, on_hide=self.engine.set_hide_not_money,
+                                      use_roi=self.engine.use_roi, on_roi=self.engine.set_use_roi)
+        self.settings.grid(row=3, column=0, sticky="ew", padx=14, pady=(6, 6))
         self.actions = ActionBar(right, on_history=self._open_history, on_reset=self._reset, on_export=self._export)
-        self.actions.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 14))
+        self.actions.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 10))
 
         self.status = StatusBar(self)
         self.status.grid(row=2, column=0, sticky="ew", padx=28, pady=(6, 10))
@@ -123,11 +124,16 @@ class App(ctk.CTk):
         """Cập nhật huy hiệu ở tiêu đề và dòng chú thích trong cài đặt theo mô hình đang dùng."""
         if info is None:
             return
-        self.header.set_model_status(True, info.name)
+        det_label = "YOLO" if self.engine.detector_kind == "yolo" else "OpenCV"
+        self.header.set_model_status(True, f"{info.name} · {det_label}")
         self.settings.set_model(info.name)
         if info.trusted:
-            self.settings.set_model_note(texts.MODEL_INFO.format(
-                n=len(info.classes), src=model_registry.SOURCE_TEXT[info.classes_source], mb=info.size_mb))
+            self.settings.set_model_note(
+                texts.MODEL_INFO.format(
+                    n=len(info.classes), src=model_registry.SOURCE_TEXT[info.classes_source], mb=info.size_mb
+                )
+                + f" · tìm tờ: {det_label}"
+            )
         else:
             self.settings.set_model_note(texts.MODEL_UNTRUSTED.format(name=info.name), warn=True)
 
@@ -171,6 +177,8 @@ class App(ctk.CTk):
     def _render(self, frame: np.ndarray, state) -> None:
         """Co khung trước, vẽ lớp phủ lên ảnh đã co (nhỏ hơn nhiều so với vẽ lên khung gốc), rồi hiển thị."""
         img, s = self.video.fit(frame)
+        if self.engine.use_roi:
+            draw_roi(img, config.ROI_BOX)
         draw_tracks(img, state, s)
         self.video.show(img)
 
@@ -184,6 +192,8 @@ class App(ctk.CTk):
             fmt = texts.TURN_FLASH if turn.rev == 1 else texts.TURN_UPDATE_FLASH
             self.status.flash(fmt.format(turn=turn.turn, total=total, n=n), theme.GOOD, 5.0)
             self.speaker.say_total(turn.total, n)
+        if self._hist is not None and self._hist.winfo_exists():
+            self._hist.reload()
 
     # ------------------------------------------------------------------ nguồn ảnh
     def _toggle(self) -> None:
@@ -250,14 +260,28 @@ class App(ctk.CTk):
             return
         from tkinter import filedialog
         config.EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            import openpyxl  # noqa: F401
+            has_xlsx = True
+        except ImportError:
+            has_xlsx = False
+        filetypes = [("Excel (*.xlsx)", "*.xlsx"), ("CSV (*.csv)", "*.csv")] if has_xlsx else [("CSV (*.csv)", "*.csv")]
         path = filedialog.asksaveasfilename(
-            title="Xuất nhật ký thu ngân", initialdir=str(config.EXPORT_DIR), defaultextension=".csv",
-            initialfile="thu_ngan.csv", filetypes=[("CSV", "*.csv")])
+            title="Xuất nhật ký thu ngân",
+            initialdir=str(config.EXPORT_DIR),
+            defaultextension=".xlsx" if has_xlsx else ".csv",
+            initialfile="thu_ngan.xlsx" if has_xlsx else "thu_ngan.csv",
+            filetypes=filetypes,
+        )
         if not path:
             return
         try:
-            self.status.flash(f"Đã xuất: {self.engine.export_csv(path)}", theme.GOOD)
-        except OSError as exc:
+            if path.lower().endswith(".xlsx"):
+                saved = self.engine.export_excel(path)
+            else:
+                saved = self.engine.export_csv(path)
+            self.status.flash(f"Đã xuất: {saved}", theme.GOOD)
+        except (OSError, RuntimeError) as exc:
             self.status.flash(f"Không xuất được: {exc}", theme.DANGER)
 
     def _set_sound(self, enabled: bool) -> None:

@@ -190,9 +190,11 @@ class Aggregator:
         else:
             self._stable_frames = 0
         self._last_sig = sig
+        total_preview = sum(v.value for v in present if v.id in sure_ids)
         need = config.UNSURE_STABLE_FRAMES if n_unsure else config.TOTAL_STABLE_FRAMES
-        self._stable = bool(present) and self._stable_frames >= need
-        if not present or self._stable_frames != need:
+        allow_log = total_preview > 0 or config.LOG_ZERO_TURNS
+        self._stable = bool(present) and self._stable_frames >= need and allow_log
+        if not present or self._stable_frames != need or not allow_log:
             return ()
 
         ids = frozenset(v.id for v in present)
@@ -227,6 +229,11 @@ class Aggregator:
             t.guess, t.guess_conf = res.label, res.confidence
         if res is None or fast or any(r in config.NO_VOTE_REASONS for r in d.reasons):
             return
+        if t.locked is not None and res.status == "not_money" and res.confidence >= config.HIDE_NOT_MONEY_CONF:
+            t.conflict += 2
+            if t.conflict >= config.LOCK_OVERRIDE_VOTES:
+                t.locked, t.conflict = None, 0
+                t.history.clear()
         key = res.label if res.status in ("ok", "not_money") else UNCERTAIN_KEY
         t.history.append((key, max(config.VOTE_WEIGHT_MIN, d.rect.quality)))
         label, share = self._decide(t)
@@ -255,7 +262,8 @@ class Aggregator:
                     pairs.append((1.0 + iou, ti, di))
                     continue
                 d_area = cv2.contourArea(d.corners.astype(np.float32))
-                if not (0.5 <= d_area / max(t_area, 1.0) <= 2.0):       # cùng cỡ mới ghép
+                area_lo, area_hi = (0.65, 1.55) if t.locked else (0.5, 2.0)
+                if not (area_lo <= d_area / max(t_area, 1.0) <= area_hi):       # cùng cỡ mới ghép
                     continue
                 dc = np.array([(d.box[0] + d.box[2]) / 2, (d.box[1] + d.box[3]) / 2])
                 dist = float(np.linalg.norm(tc - dc)) / long_side
@@ -298,7 +306,12 @@ class Aggregator:
             status, value = STATUS_NOT_MONEY, 0
         else:
             status, value = STATUS_STABLE, config.class_to_value(label)
-        return TrackView(t.id, t.box, t.corners, label, value, status, share, t.reasons,
+        conf_out = (
+            (float(t.guess_conf) if (t.guess and t.guess != config.NOT_MONEY_CLASS) else 0.0)
+            if status in (STATUS_UNCERTAIN, STATUS_WARNING)
+            else share
+        )
+        return TrackView(t.id, t.box, t.corners, label, value, status, conf_out, t.reasons,
                          t.missed == 0, t.guess, t.guess_conf, bool(t.locked and t.conflict))
 
     def _views(self) -> list[TrackView]:

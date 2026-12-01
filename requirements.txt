@@ -5,3 +5,4 @@ pillow>=10.0
 onnxruntime>=1.17        # có GPU NVIDIA: dùng onnxruntime-gpu
 customtkinter>=5.2
 pyttsx3>=2.90            # đọc to tổng tiền (tuỳ chọn, thiếu thì app vẫn chạy)
+openpyxl>=3.1            # xuất báo cáo Excel .xlsx (tuỳ chọn)

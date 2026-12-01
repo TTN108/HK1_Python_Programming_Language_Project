@@ -34,6 +34,25 @@ def _label_text(v: TrackView) -> str:
     return "?"
 
 
+def draw_roi(img: np.ndarray, roi_box: tuple[float, float, float, float] = config.ROI_BOX) -> np.ndarray:
+    """Vẽ khung vùng đặt/đưa tiền (ROI) lên ảnh hiển thị để người dùng căn tờ vào đúng vùng quét."""
+    h, w = img.shape[:2]
+    x1 = max(2, min(w - 3, int(round(roi_box[0] * w))))
+    y1 = max(2, min(h - 3, int(round(roi_box[1] * h))))
+    x2 = max(x1 + 10, min(w - 3, int(round(roi_box[2] * w))))
+    y2 = max(y1 + 10, min(h - 3, int(round(roi_box[3] * h))))
+    color = theme.hex_to_bgr(theme.ACCENT)
+    cv2.rectangle(img, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
+    L = max(18, min((x2 - x1) // 8, (y2 - y1) // 8))
+    for cx, cy, sx, sy in ((x1, y1, 1, 1), (x2, y1, -1, 1), (x2, y2, -1, -1), (x1, y2, 1, -1)):
+        cv2.line(img, (cx, cy), (cx + sx * L, cy), color, 3, cv2.LINE_AA)
+        cv2.line(img, (cx, cy), (cx, cy + sy * L), color, 3, cv2.LINE_AA)
+    fscale = max(0.5, w / 1600)
+    cv2.putText(img, "Vung dat tien (ROI)", (x1 + 8, max(20, y1 - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX, fscale, color, 1, cv2.LINE_AA)
+    return img
+
+
 def draw_tracks(img: np.ndarray, state: FrameState, scale: float = 1.0) -> np.ndarray:
     """Vẽ khung + nhãn từng tờ THẲNG lên img (không sao chép); scale = tỉ lệ img so với khung gốc."""
     h, w = img.shape[:2]

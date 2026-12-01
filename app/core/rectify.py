@@ -49,7 +49,12 @@ def estimate_occlusion(det: NoteDetection) -> float:
     return float(np.clip(0.5 * low + 0.5 * det.hand_contact, 0.0, 1.0))
 
 
-def rectify(frame_bgr: np.ndarray, det: NoteDetection, size: int = config.WARP_SIZE) -> RectifiedNote:
+def rectify(
+    frame_bgr: np.ndarray,
+    det: NoteDetection,
+    size: int = config.WARP_SIZE,
+    bounds: tuple[int, int, int, int] | None = None,
+) -> RectifiedNote:
     h, w = frame_bgr.shape[:2]
     corners = np.asarray(det.corners, np.float32)
     flat = warp_note(frame_bgr, corners, size)
@@ -57,10 +62,11 @@ def rectify(frame_bgr: np.ndarray, det: NoteDetection, size: int = config.WARP_S
     area_ratio = float(cv2.contourArea(corners) / float(w * h))
     occlusion = estimate_occlusion(det)
 
+    bx1, by1, bx2, by2 = bounds if bounds is not None else (0, 0, w, h)
     reasons = []
-    margin = max(config.EDGE_MARGIN_PX, 0.005 * w)
-    if (corners[:, 0] < margin).any() or (corners[:, 0] > w - 1 - margin).any() \
-            or (corners[:, 1] < margin).any() or (corners[:, 1] > h - 1 - margin).any():
+    margin = max(config.EDGE_MARGIN_PX, 0.005 * max(bx2 - bx1, 1))
+    if (corners[:, 0] < bx1 + margin).any() or (corners[:, 0] > bx2 - 1 - margin).any() \
+            or (corners[:, 1] < by1 + margin).any() or (corners[:, 1] > by2 - 1 - margin).any():
         reasons.append("cut_by_edge")
     if area_ratio < config.MIN_AREA_RATIO:
         reasons.append("too_small")

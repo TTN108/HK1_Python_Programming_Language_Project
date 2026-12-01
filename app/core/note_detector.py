@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 import cv2
@@ -89,13 +90,13 @@ class ClassicParams:
 
     # --- tầng 3: theo dõi theo thời gian ---
     temporal: bool = True
-    fast_px: float = 5.0             # tờ di chuyển nhanh hơn mức này (px/khung): bỏ theo dõi, tìm lại toàn khung mỗi khung
+    fast_px: float = 10.0            # tờ di chuyển nhanh hơn mức này (px/khung): bỏ theo dõi, tìm lại toàn khung mỗi khung
     full_every: int = 3              # tìm thô toàn khung mỗi N khung khi đang theo dõi (1 = mọi khung)
     track_radius_min: float = 6.0     # tầm quét khi theo dõi = min + track_radius_gain x tốc độ (px/khung), tối đa max
     track_radius_gain: float = 0.7
     track_radius_max: float = 26.0
     track_min_quality: float = 0.55  # chất lượng tinh chỉnh tối thiểu để giữ theo dõi
-    smooth_alpha: float = 1.0        # <1: làm mượt góc giữa các khung (1 = tắt); chỉ áp khi tờ gần như đứng yên
+    smooth_alpha: float = 0.55       # <1: làm mượt góc giữa các khung (1 = tắt); chỉ áp khi tờ gần như đứng yên
     smooth_max_px: float = 6.0       # tờ dịch chuyển hơn mức này (px/khung) thì không làm mượt (tránh trễ)
 
 
@@ -692,11 +693,167 @@ class ClassicNoteDetector:
         return out
 
 
-def create_detector(kind: str = "classic", **kwargs) -> NoteDetector:
+class YoloNoteDetector:
+    """Bộ tìm tờ tiền bằng mô hình YOLO xuất ONNX (chạy trên ONNX Runtime, không cần torch/ultralytics).
+
+    Hỗ trợ cả 2 định dạng đầu ra Ultralytics:
+      - Đã NMS sẵn (export nms=True): shape (1, N, 6) gồm [x1, y1, x2, y2, conf, cls]
+      - Chưa NMS (mặc định Ultralytics): shape (1, 4+nc, N) hoặc (1, N, 4+nc) gồm [cx, cy, w, h, cls_scores...]
+    """
+
+    def __init__(
+        self,
+        model_path: str | Path | None = None,
+        max_notes: int = 5,
+        conf_threshold: float | None = None,
+        iou_threshold: float | None = None,
+        input_size: int | None = None,
+        providers: list[str] | None = None,
+    ) -> None:
+        import onnxruntime as ort
+        from app import config
+
+        self.model_path = Path(model_path or config.YOLO_DETECTOR_PATH)
+        if not self.model_path.exists():
+            raise FileNotFoundError(
+                f"Chưa có file mô hình YOLO: {self.model_path}. "
+                "Chạy notebooks/train_yolo_detector.ipynb trên Colab để tạo và chép vào models/."
+            )
+        if self.model_path.stat().st_size == 0:
+            raise ValueError(f"File mô hình YOLO rỗng: {self.model_path}")
+
+        self.max_notes = max(1, int(max_notes))
+        self.conf_threshold = float(config.YOLO_CONF if conf_threshold is None else conf_threshold)
+        self.iou_threshold = float(config.YOLO_IOU if iou_threshold is None else iou_threshold)
+        self.last_ms = 0.0
+        self.last_info: dict = {}
+
+        opts = ort.SessionOptions()
+        if config.ONNX_THREADS:
+            opts.intra_op_num_threads = config.ONNX_THREADS
+        avail = ort.get_available_providers()
+        default_prov = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in avail else ["CPUExecutionProvider"]
+        self.session = ort.InferenceSession(str(self.model_path), sess_options=opts, providers=providers or default_prov)
+
+        inp = self.session.get_inputs()[0]
+        self._input_name = inp.name
+        self._dtype = np.float16 if "float16" in str(inp.type) else np.float32
+        shape = list(inp.shape)
+        if input_size is not None:
+            self.input_size = int(input_size)
+        elif len(shape) == 4 and isinstance(shape[2], int):
+            self.input_size = int(shape[2])
+        else:
+            self.input_size = int(config.YOLO_INPUT_SIZE)
+
+    def reset(self) -> None:
+        return None
+
+    def _preprocess(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, float, int, int]:
+        h0, w0 = frame_bgr.shape[:2]
+        s = self.input_size
+        scale = min(s / max(w0, 1), s / max(h0, 1))
+        nw, nh = max(1, int(round(w0 * scale))), max(1, int(round(h0 * scale)))
+        dw, dh = (s - nw) / 2.0, (s - nh) / 2.0
+        resized = cv2.resize(frame_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        canvas = np.full((s, s, 3), 114, dtype=np.uint8)
+        top, left = int(round(dh - 0.1)), int(round(dw - 0.1))
+        canvas[top:top + nh, left:left + nw] = resized
+        rgb = np.ascontiguousarray(canvas[..., ::-1]).astype(np.float32) / 255.0
+        blob = np.ascontiguousarray(rgb.transpose(2, 0, 1))[None].astype(self._dtype, copy=False)
+        return blob, scale, left, top
+
+    def _parse_outputs(self, raw: np.ndarray) -> list[tuple[float, float, float, float, float]]:
+        arr = np.asarray(raw, dtype=np.float32)
+        if arr.ndim == 3 and arr.shape[0] == 1:
+            arr = arr[0]
+        if arr.ndim != 2:
+            return []
+
+        # Trường hợp 1: model export với nms=True -> (N, 6) = [x1, y1, x2, y2, conf, cls]
+        is_nms = arr.shape[1] == 6 and (
+            arr.shape[0] != 5
+            or (bool(np.all(arr[:, 5] == np.floor(arr[:, 5]))) and bool(np.all((arr[:, 4] >= 0.0) & (arr[:, 4] <= 1.0))))
+        )
+        if is_nms:
+            keep = arr[arr[:, 4] >= self.conf_threshold]
+            return [(float(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])) for r in keep]
+
+        # Trường hợp 2: đầu ra thô Ultralytics -> (4+nc, N) hoặc (N, 4+nc)
+        if (arr.shape[0] < arr.shape[1] and arr.shape[0] >= 5) or (arr.shape[0] == 5 and arr.shape[1] != 5):
+            arr = arr.T
+        if arr.shape[1] < 5:
+            return []
+        scores = arr[:, 4:].max(axis=1)
+        mask = scores >= self.conf_threshold
+        if not mask.any():
+            return []
+        sel = arr[mask]
+        sel_scores = scores[mask]
+        cx, cy, bw, bh = sel[:, 0], sel[:, 1], sel[:, 2], sel[:, 3]
+        x1 = cx - bw / 2.0
+        y1 = cy - bh / 2.0
+        x2 = cx + bw / 2.0
+        y2 = cy + bh / 2.0
+        boxes_xywh = np.stack([x1, y1, bw, bh], axis=1).tolist()
+        idxs = cv2.dnn.NMSBoxes(boxes_xywh, sel_scores.tolist(), self.conf_threshold, self.iou_threshold)
+        keep_ids = np.asarray(idxs).ravel().tolist() if len(idxs) > 0 else []
+        return [(float(x1[i]), float(y1[i]), float(x2[i]), float(y2[i]), float(sel_scores[i])) for i in keep_ids]
+
+    def detect(self, frame_bgr: np.ndarray) -> list[NoteDetection]:
+        if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3 or frame_bgr.dtype != np.uint8:
+            raise ValueError("Khung hình phải là mảng uint8 dạng HxWx3 (BGR)")
+        t0 = time.perf_counter()
+        h0, w0 = frame_bgr.shape[:2]
+        blob, scale, left, top = self._preprocess(frame_bgr)
+        raw = self.session.run(None, {self._input_name: blob})[0]
+        preds = self._parse_outputs(raw)
+
+        dets: list[NoteDetection] = []
+        for rx1, ry1, rx2, ry2, conf in preds:
+            x1 = float(np.clip((rx1 - left) / scale, 0.0, w0 - 1.0))
+            y1 = float(np.clip((ry1 - top) / scale, 0.0, h0 - 1.0))
+            x2 = float(np.clip((rx2 - left) / scale, 0.0, w0 - 1.0))
+            y2 = float(np.clip((ry2 - top) / scale, 0.0, h0 - 1.0))
+            if x2 - x1 < 12.0 or y2 - y1 < 12.0:
+                continue
+            # Giữ nguyên thứ tự góc trục khung hình (TL, TR, BR, BL) để tờ gấp gần vuông (w ≈ h)
+            # không bị lật góc 90° qua lại giữa các khung làm Aggregator hủy phiếu vì vượt ROT_SKIP_DEG.
+            corners = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
+            dets.append(NoteDetection(
+                box=(x1, y1, x2, y2),
+                corners=corners,
+                corner_conf=np.ones(4, dtype=np.float32),
+                score=float(min(1.0, conf)),
+                hand_contact=0.0,
+                source="yolo",
+            ))
+        dets.sort(key=lambda d: -d.score)
+        dets = dets[: self.max_notes]
+        self.last_ms = (time.perf_counter() - t0) * 1000.0
+        self.last_info = {"mode": "yolo", "n_tracked": len(dets)}
+        return dets
+
+
+def create_detector(kind: str = "auto", **kwargs) -> NoteDetector:
+    from app import config
+
+    yolo_path = Path(kwargs.pop("yolo_path", None) or config.YOLO_DETECTOR_PATH)
+    max_notes = kwargs.get("max_notes")
+    if max_notes is None and isinstance(kwargs.get("params"), ClassicParams):
+        max_notes = kwargs["params"].max_notes
+    if kind == "auto":
+        kind = "yolo" if (yolo_path.exists() and yolo_path.stat().st_size > 0) else "classic"
     if kind == "classic":
-        return ClassicNoteDetector(**kwargs)
+        return ClassicNoteDetector(params=kwargs.get("params"))
     if kind == "yolo":
-        raise NotImplementedError("Bản YOLO chưa làm; hiện chỉ có kind='classic'")
+        return YoloNoteDetector(
+            model_path=kwargs.get("model_path", yolo_path),
+            max_notes=max_notes or 5,
+            conf_threshold=kwargs.get("conf_threshold"),
+            iou_threshold=kwargs.get("iou_threshold"),
+            input_size=kwargs.get("input_size"),
+        )
     raise ValueError(f"kind không hợp lệ: {kind!r}")
 
 

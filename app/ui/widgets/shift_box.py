@@ -17,10 +17,10 @@ class ShiftBox(ctk.CTkFrame):
         self._var = ctk.StringVar()
         self._var.trace_add("write", lambda *_: on_change(self._var.get()))
         ctk.CTkLabel(self, text=texts.SHIFT_LABEL, font=theme.font(12), text_color=theme.MUTED,
-                     anchor="w").pack(anchor="w", padx=14, pady=(10, 2))
-        ctk.CTkEntry(self, textvariable=self._var, placeholder_text=texts.SHIFT_PLACEHOLDER, height=32,
+                     anchor="w").pack(anchor="w", padx=14, pady=(6, 2))
+        ctk.CTkEntry(self, textvariable=self._var, placeholder_text=texts.SHIFT_PLACEHOLDER, height=30,
                      font=theme.font(13), fg_color=theme.PANEL, border_width=0,
-                     text_color=theme.TEXT).pack(fill="x", padx=14, pady=(0, 12))
+                     text_color=theme.TEXT).pack(fill="x", padx=14, pady=(0, 8))
 
     def text(self) -> str:
         return self._var.get().strip()

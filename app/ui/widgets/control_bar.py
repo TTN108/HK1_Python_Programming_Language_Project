@@ -18,7 +18,7 @@ def make_button(parent, text: str, command: Callable, kind: str = "neutral", wid
     }[kind]
     kwargs = {"width": width} if width else {}
     return ctk.CTkButton(parent, text=text, command=command, fg_color=colors[0], hover_color=colors[1],
-                         text_color=colors[2], corner_radius=theme.RADIUS_SM, height=40,
+                         text_color=colors[2], corner_radius=theme.RADIUS_SM, height=36,
                          font=theme.font(13, True), **kwargs)
 
 

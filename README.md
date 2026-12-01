@@ -1,6 +1,6 @@
-# Money Counter — Kiểm đếm tiền VND bằng Computer Vision
+# Money Counter — Nhật ký thu ngân & Kiểm đếm tiền VND bằng Computer Vision
 
-Camera → tìm từng tờ tiền → nắn phẳng → phân loại mệnh giá (MobileNetV3-Small, ONNX) → bỏ phiếu qua nhiều khung hình → **tổng tiền ổn định**, hiển thị trên giao diện, có đọc to bằng tiếng Việt.
+Camera → (ROI) tìm từng tờ tiền (`YOLO ONNX` hoặc `OpenCV`) → nắn phẳng → phân loại mệnh giá (MobileNetV3-Small, ONNX) → bỏ phiếu qua nhiều khung hình → **tổng tiền ổn định**, tự động ghi lượt kèm ảnh đối soát, đọc to bằng tiếng Việt và xuất báo cáo Excel (`.xlsx`) / CSV.
 
 ## Chạy nhanh
 
@@ -10,6 +10,7 @@ python -m venv .venv
 pip install -r requirements.txt
 python tools/check_env.py             # kiểm tra môi trường + nạp thử mô hình
 python main.py                        # mở giao diện
+python -m pytest -v tests/            # chạy bộ kiểm thử tự động
 ```
 
 Tuỳ chọn: `python main.py --source 0` (tự bật webcam), `--source video.mp4`, `--no-sound`.
@@ -20,51 +21,51 @@ Yêu cầu Python 3.10+ (khuyến nghị 3.12; **không dùng 3.14**).
 ```
 money-counter/
 ├── main.py                  Điểm vào: python main.py
-├── requirements.txt         Thư viện để CHẠY app
+├── requirements.txt         Thư viện để CHẠY app (gồm openpyxl xuất Excel)
 ├── requirements-train.txt   Thư viện để HUẤN LUYỆN (torch, ...) — không cần khi chỉ chạy app
 │
 ├── app/
-│   ├── config.py            ★ Mọi hằng số & ngưỡng (camera, độ tin cậy, bỏ phiếu, đường dẫn...)
+│   ├── config.py            ★ Mọi hằng số & ngưỡng (detector/YOLO, ROI, độ tin cậy, bỏ phiếu, đường dẫn...)
 │   ├── engine.py            Cầu nối: chạy lõi ở luồng nền, đưa kết quả cho giao diện
 │   │
 │   ├── core/                LÕI XỬ LÝ ẢNH — không biết gì về giao diện
 │   │   ├── camera.py          đọc webcam / video ở luồng nền
-│   │   ├── note_detector.py   tìm tờ tiền + 4 góc (OpenCV cổ điển)
+│   │   ├── note_detector.py   tìm tờ tiền: ClassicNoteDetector (OpenCV) & YoloNoteDetector (ONNX)
 │   │   ├── rectify.py         nắn phẳng 224×224, đo độ nét/che
 │   │   ├── classifier.py      ONNX Runtime: mệnh giá + độ tin cậy
 │   │   ├── model_registry.py  liệt kê các mô hình .onnx trong models/ + thứ tự lớp của từng mô hình
-│   │   ├── pipeline.py        ghép: tìm → nắn → phân loại
-│   │   └── aggregator.py      theo dõi từng tờ, bỏ phiếu, tính tổng, sửa tay
+│   │   ├── pipeline.py        ghép: ROI → tìm → nắn → phân loại + lọc không phải tiền
+│   │   └── aggregator.py      theo dõi từng tờ, bỏ phiếu, chống nhảy số, chốt lượt
 │   │
 │   ├── services/            Dịch vụ phụ, độc lập với giao diện
 │   │   ├── speech.py          đọc to tổng tiền (pyttsx3, tiếng Việt)
-│   │   └── storage.py         lịch sử các lượt (xuất CSV) + lưu ảnh chụp
+│   │   └── storage.py         nhật ký JSONL + ảnh chụp + ghi song song SQLite + xuất Excel/CSV
 │   │
 │   └── ui/                  GIAO DIỆN (CustomTkinter)
 │       ├── theme.py           ★ màu sắc, phông, kích thước — đổi diện mạo ở đây
 │       ├── texts.py           ★ mọi câu chữ hiển thị + hàm định dạng tiền
-│       ├── overlay.py         vẽ khung/nhãn từng tờ lên video
+│       ├── overlay.py         vẽ khung ROI và khung/nhãn từng tờ lên video
 │       ├── app.py             cửa sổ chính: ghép widget, nối với engine
 │       └── widgets/           mỗi khối giao diện một file nhỏ
-│           ├── header.py        tiêu đề, trạng thái mô hình, FPS
+│           ├── header.py        tiêu đề, trạng thái mô hình/detector, FPS
 │           ├── video_panel.py   khung video
-│           ├── control_bar.py   Bắt đầu/Dừng, Mở tệp, Chụp ảnh, chọn camera
-│           ├── total_card.py    thẻ TỔNG TIỀN
-│           ├── note_list.py     danh sách từng tờ + ô sửa tay mệnh giá
-│           ├── settings_panel.py  chọn mô hình, ngưỡng tin cậy, đọc to, TTA
-│           ├── action_bar.py    Ghi nhận lượt, Làm lại, Xuất CSV
-│           └── status_bar.py    thời gian xử lý, thông báo ngắn
+│           ├── control_bar.py   Bắt đầu/Dừng, Mở tệp…, chọn camera
+│           ├── total_card.py    thẻ TIỀN KHÁCH ĐƯA
+│           ├── note_list.py     chi tiết từng tờ đang trong khung
+│           ├── shift_box.py     ô nhập Ca / nhân viên đang trực
+│           ├── settings_panel.py  chọn mô hình, ngưỡng tin cậy, đọc to, TTA, ẩn vật lạ, ROI
+│           ├── action_bar.py    Nhật ký, Làm mới theo dõi, Xuất Excel/CSV
+│           ├── history_window.py  cửa sổ xem lại nhật ký theo ngày/ca + ảnh chụp đối soát
+│           └── status_bar.py    thời gian xử lý, thông báo ngắn, tổng phiên
 │
-├── training/                HUẤN LUYỆN (TV2): prepare_data → train → export_onnx → evaluate. App không import gói này
-│   ├── config.py              10 lớp + kích thước ảnh + chuẩn hoá (nguồn thứ tự lớp lúc train)
-│   ├── prepare_data.py · dataset.py · train.py · export_onnx.py · evaluate.py · classifier.py
-│   └── (chạy: python -m training.train ...  — xem docs/TRAINING.md)
-├── models/                  MỖI MÔ HÌNH = <tên>.onnx + <tên>.classes.json (thứ tự lớp). Ứng dụng tự liệt kê, chọn ở ô "Mô hình"
-│                            hiện có: currency_classifier_v1.onnx (TV Nghĩa); best_mobilenetv3.pth, confusion_matrix.png
-├── notebooks/               train_mobilenetv3.ipynb (Colab), test_models.ipynb (kiểm thử cục bộ)
+├── src/storage/             Module lưu trữ SQLite, tính tổng & xuất Excel/CSV (TV4)
+├── tests/                   Bộ kiểm thử tự động pytest (test_storage.py, test_core_fixes.py)
+├── training/                HUẤN LUYỆN bộ phân loại (TV2): prepare_data → train → export_onnx → evaluate
+├── models/                  currency_classifier_v1.onnx (+ .classes.json); đặt thêm note_detector_yolo.onnx để tự bật YOLO
+├── notebooks/               train_mobilenetv3.ipynb, train_yolo_detector.ipynb (Colab), test_models.ipynb
 ├── tools/check_env.py       kiểm tra môi trường
-├── docs/                    MODEL_REPORT.md (báo cáo mô hình), TRAINING.md (quy trình huấn luyện TV2), CORE.md (mô tả lõi), PROJECT_CONTEXT.md
-└── outputs/                 ảnh chụp, file CSV xuất ra (không đẩy lên Git)
+├── docs/                    MODEL_REPORT.md, TRAINING.md, CORE.md, PROJECT_CONTEXT.md
+└── outputs/                 ảnh chụp, nhật ký JSONL/SQLite, file Excel/CSV xuất ra (không đẩy lên Git)
 ```
 
 ## Luồng dữ liệu

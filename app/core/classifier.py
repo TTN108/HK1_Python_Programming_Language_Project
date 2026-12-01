@@ -147,19 +147,32 @@ class CurrencyClassifier:
             raise ValueError(f"Mô hình trả {out.shape[1]} lớp, CLASSES có {len(self.classes)} lớp")
         return self._to_probs(out)
 
+    @staticmethod
+    def _is_confusable_pair(a: str, b: str) -> bool:
+        if a == b:
+            return False
+        pair = {a, b}
+        return any(pair == cp for cp in config.CONFUSABLE_COLOR_PAIRS)
+
     def _make_result(self, p: np.ndarray) -> ClassifyResult:
         order = np.argsort(p)[::-1]
         top = int(order[0])
         label, conf = self.classes[top], float(p[top])
         second = int(order[1]) if len(order) > 1 else top
+        second_label, second_conf = self.classes[second], float(p[second])
         if label == config.NOT_MONEY_CLASS:
             status = STATUS_NOT_MONEY
         elif conf < self.conf_threshold:
             status = STATUS_UNCERTAIN
+        elif (
+            self._is_confusable_pair(label, second_label)
+            and (conf < config.CONFUSABLE_MIN_CONF or (conf - second_conf) < config.CONFUSABLE_MIN_MARGIN)
+        ):
+            status = STATUS_UNCERTAIN
         else:
             status = STATUS_OK
         value = config.class_to_value(label) if status == STATUS_OK else 0
-        return ClassifyResult(label, conf, status, value, (self.classes[second], float(p[second])), p)
+        return ClassifyResult(label, conf, status, value, (second_label, second_conf), p)
 
     # ------------------------------------------------------------------
     def predict_batch(self, images: Sequence[np.ndarray], bgr: bool = False) -> list[ClassifyResult]:
@@ -177,6 +190,17 @@ class CurrencyClassifier:
             if weak:  # chỉ tờ kém chắc chắn mới chạy thêm lượt xoay 180° rồi lấy trung bình
                 rotated = np.ascontiguousarray(x[weak][:, :, ::-1, ::-1])
                 probs[weak] = (probs[weak] + self._run(rotated)) / 2.0
+                # Nếu top-1 & top-2 rơi vào cặp dễ nhầm cùng màu (10k<->200k, 20k<->500k) mà chưa thật chắc,
+                # chạy thêm lượt lật ngang (khớp augmentation HorizontalFlip lúc train v2) để tăng độ tin cậy.
+                ambiguous = []
+                for idx in weak:
+                    order = np.argsort(probs[idx])[::-1]
+                    if len(order) >= 2 and probs[idx][order[0]] < 0.88:
+                        if self._is_confusable_pair(self.classes[int(order[0])], self.classes[int(order[1])]):
+                            ambiguous.append(idx)
+                if ambiguous:
+                    flipped = np.ascontiguousarray(x[ambiguous][:, :, :, ::-1])
+                    probs[ambiguous] = (2.0 * probs[ambiguous] + self._run(flipped)) / 3.0
         self.last_ms = (time.perf_counter() - t0) * 1000.0
         return [self._make_result(p) for p in probs]
 

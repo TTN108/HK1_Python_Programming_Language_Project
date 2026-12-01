@@ -42,11 +42,23 @@ def describe(path: Path | str) -> ModelInfo:
     return ModelInfo(path, tuple(classes), source)
 
 
+def _is_detector_onnx(path: Path, yolo_resolved: Path) -> bool:
+    """Nhận diện file ONNX của bộ tìm tờ (YOLO/detector) để không đưa vào danh sách Classifier."""
+    stem = path.stem.lower()
+    return path.resolve() == yolo_resolved or "yolo" in stem or "detector" in stem
+
+
 def discover(models_dir: Path | None = None) -> list[ModelInfo]:
-    """Mọi .onnx không rỗng trong models/, mô hình mặc định (config.CLASSIFIER_PATH) đứng đầu."""
+    """Mọi classifier .onnx không rỗng trong models/, ưu tiên mô hình mặc định đứng đầu."""
     folder = Path(models_dir or config.MODELS_DIR)
-    paths = sorted(p for p in folder.glob("*.onnx") if p.stat().st_size > 0)
-    paths.sort(key=lambda p: p.resolve() != Path(config.CLASSIFIER_PATH).resolve())
+    yolo_resolved = Path(config.YOLO_DETECTOR_PATH).resolve()
+    default_resolved = config.default_classifier_path(folder).resolve()
+    paths = sorted(
+        p
+        for p in folder.glob("*.onnx")
+        if p.is_file() and p.stat().st_size > 0 and not _is_detector_onnx(p, yolo_resolved)
+    )
+    paths.sort(key=lambda p: p.resolve() != default_resolved)
     infos = []
     for p in paths:
         try:

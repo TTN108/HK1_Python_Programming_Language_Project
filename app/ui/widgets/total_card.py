@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import customtkinter as ctk
 
+from app import config
 from app.core.aggregator import FrameState
 from app.ui import texts, theme
 
@@ -13,15 +14,15 @@ class TotalCard(ctk.CTkFrame):
         self._cache: tuple | None = None
         self._title = ctk.CTkLabel(self, text=texts.TOTAL_TITLE, font=theme.font(12, True),
                                    text_color="#DDE6FF", anchor="w")
-        self._title.pack(anchor="w", padx=20, pady=(14, 0))
-        self._total = ctk.CTkLabel(self, text="0 ₫", font=theme.font(40, True),
+        self._title.pack(anchor="w", padx=18, pady=(10, 0))
+        self._total = ctk.CTkLabel(self, text="0 ₫", font=theme.font(34, True),
                                    text_color=theme.ON_ACCENT, anchor="w")
-        self._total.pack(anchor="w", padx=20)
+        self._total.pack(anchor="w", padx=18)
         self._count = ctk.CTkLabel(self, text="", font=theme.font(13), text_color="#DDE6FF", anchor="w")
-        self._count.pack(anchor="w", padx=20)
+        self._count.pack(anchor="w", padx=18)
         self._hint = ctk.CTkLabel(self, text=texts.HINT_EMPTY, font=theme.font(12),
                                   text_color="#DDE6FF", anchor="w", justify="left", wraplength=340)
-        self._hint.pack(anchor="w", padx=20, pady=(2, 14))
+        self._hint.pack(anchor="w", padx=18, pady=(2, 10))
 
     def update_state(self, state: FrameState | None) -> None:
         if state is None or not state.tracks:
@@ -31,7 +32,8 @@ class TotalCard(ctk.CTkFrame):
         if state.n_unsure:
             parts.append(f"{state.n_unsure} chưa chắc")
         if state.n_unsure:
-            hint, color = texts.HINT_UNSURE, theme.WARN
+            hint = texts.HINT_UNSURE_ONLY if (state.n_sure == 0 and not config.LOG_ZERO_TURNS) else texts.HINT_UNSURE
+            color = theme.WARN
         elif state.stable:
             hint, color = texts.HINT_STABLE.format(n=state.turn_no), theme.GOOD
         else:

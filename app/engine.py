@@ -59,6 +59,7 @@ class Engine:
         self.audit = AuditLog(self._session)      # ảnh chụp + nhật ký từng lượt (xem app/services/storage.py)
 
         self._lock = threading.Lock()             # bảo vệ aggregator (luồng nền + giao diện cùng dùng)
+        self._pipe_lock = threading.Lock()        # bảo vệ pipeline/detector khi đổi model hoặc bật/tắt ROI
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._camera: Camera | None = None
@@ -124,6 +125,10 @@ class Engine:
         """Xuất toàn bộ nhật ký (các lượt + tổng theo ca) ra CSV. Trả đường dẫn đã ghi."""
         return self.audit.export_csv(path)
 
+    def export_excel(self, path) -> str:
+        """Xuất toàn bộ nhật ký (các lượt + tổng theo ca) ra Excel (.xlsx). Trả đường dẫn đã ghi."""
+        return self.audit.export_excel(path)
+
     def reset(self) -> None:
         """Làm mới theo dõi tờ. KHÔNG xoá các lượt đã ghi."""
         with self._lock:
@@ -156,7 +161,7 @@ class Engine:
             use_tta=old.use_tta if old else None,
         )
         new.warmup()
-        with self._lock:
+        with self._pipe_lock, self._lock:
             self.classifier = new
             if self.pipeline is None:
                 self.pipeline = Pipeline(new)
@@ -169,6 +174,23 @@ class Engine:
                                self._out.fps, self._out.frame_id)
 
     # ------------------------------------------------------------------ tham số chỉnh lúc đang chạy
+    @property
+    def use_roi(self) -> bool:
+        return self.pipeline.use_roi if self.pipeline is not None else config.USE_ROI
+
+    @property
+    def detector_kind(self) -> str:
+        return self.pipeline.detector_kind if self.pipeline is not None else config.DETECTOR_KIND
+
+    def set_use_roi(self, enabled: bool) -> None:
+        if self.pipeline is None:
+            return
+        with self._pipe_lock, self._lock:
+            self.pipeline.use_roi = bool(enabled)
+            self.pipeline.reset()
+            self.aggregator.reset()
+            self._out = Output(self._out.frame, self.aggregator.state, self._out.timings,
+                               self._out.fps, self._out.frame_id)
     def set_conf_threshold(self, value: float) -> None:
         if self.classifier is not None:
             self.classifier.conf_threshold = float(value)
@@ -188,7 +210,7 @@ class Engine:
             raise RuntimeError(self.error or "Chưa nạp được mô hình")
 
     def _begin(self, cam: Camera) -> None:
-        with self._lock:
+        with self._pipe_lock, self._lock:
             self.aggregator.reset()
             self.pipeline.reset()                 # quên các tờ đang theo dõi + kết luận cũ của nguồn trước
             self._out = Output(self._out.frame, self.aggregator.state)   # xoá cờ "đã hết video" của lượt trước
@@ -210,7 +232,8 @@ class Engine:
                 frame_id += 1
                 stamps.append(time.perf_counter())
                 fps = (len(stamps) - 1) / (stamps[-1] - stamps[0]) if len(stamps) > 1 else 0.0
-                detections, timings = self.pipeline.process(frame)
+                with self._pipe_lock:
+                    detections, timings = self.pipeline.process(frame)
                 timings["cam_fps"] = cam.fps
                 with self._lock:
                     state = self.aggregator.update(detections, frame)

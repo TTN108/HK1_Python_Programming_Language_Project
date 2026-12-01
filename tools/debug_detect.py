@@ -16,10 +16,13 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.core.classifier import CurrencyClassifier  # noqa: E402
 from app.core.pipeline import Pipeline  # noqa: E402
+from app.ui.overlay import draw_roi  # noqa: E402
 
 
 def draw(frame, pipe, timings):
     out = frame.copy()
+    if pipe.use_roi:
+        draw_roi(out, pipe.roi_box)
     for d in pipe.debug:
         col = (0, 0, 255) if d["hidden"] else (0, 200, 0)
         cv2.polylines(out, [d["corners"].astype(np.int32)], True, col, 3, cv2.LINE_AA)

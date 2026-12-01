@@ -18,7 +18,13 @@ import numpy as np
 
 from app import config
 from app.core.classifier import ClassifyResult
-from app.core.note_detector import ClassicNoteDetector, ClassicParams, NoteDetection
+from app.core.note_detector import (
+    ClassicNoteDetector,
+    ClassicParams,
+    NoteDetection,
+    YoloNoteDetector,
+    create_detector,
+)
 from app.core.rectify import RectifiedNote, rectify
 
 
@@ -39,6 +45,31 @@ class Detection:
     @property
     def corners(self) -> np.ndarray:
         return self.note.corners
+
+
+def roi_rect(w: int, h: int, roi_box: tuple[float, float, float, float] = config.ROI_BOX) -> tuple[int, int, int, int]:
+    """Chuyển ROI chuẩn hoá (0..1) sang toạ độ pixel (x1, y1, x2, y2) hợp lệ."""
+    x1 = max(0, min(w - 1, int(round(roi_box[0] * w))))
+    y1 = max(0, min(h - 1, int(round(roi_box[1] * h))))
+    x2 = max(x1 + 1, min(w, int(round(roi_box[2] * w))))
+    y2 = max(y1 + 1, min(h, int(round(roi_box[3] * h))))
+    if x2 - x1 < 32 or y2 - y1 < 32:
+        return 0, 0, w, h
+    return x1, y1, x2, y2
+
+
+def _shift_detection(det: NoteDetection, dx: int, dy: int) -> NoteDetection:
+    if dx == 0 and dy == 0:
+        return det
+    x1, y1, x2, y2 = det.box
+    return NoteDetection(
+        box=(x1 + dx, y1 + dy, x2 + dx, y2 + dy),
+        corners=det.corners + np.array([dx, dy], dtype=np.float32),
+        corner_conf=det.corner_conf,
+        score=det.score,
+        hand_contact=det.hand_contact,
+        source=det.source,
+    )
 
 
 def _quad_iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -97,12 +128,24 @@ class Pipeline:
                  classify_every: int = config.CLASSIFY_EVERY):
         self.classifier = classifier
         self.max_notes = max_notes
-        self.detector = detector or ClassicNoteDetector(
-            ClassicParams(max_notes=max_notes + config.DETECT_EXTRA, work_width=config.DETECT_WORK_WIDTH,
-                          refine=config.DETECT_REFINE, temporal=config.DETECT_TEMPORAL,
-                          full_every=config.DETECT_FULL_EVERY, n_thresholds=config.DETECT_N_THRESHOLDS))
+        if detector is None:
+            params = ClassicParams(
+                max_notes=max_notes + config.DETECT_EXTRA,
+                work_width=config.DETECT_WORK_WIDTH,
+                refine=config.DETECT_REFINE,
+                temporal=config.DETECT_TEMPORAL,
+                full_every=config.DETECT_FULL_EVERY,
+                n_thresholds=config.DETECT_N_THRESHOLDS,
+                smooth_alpha=config.DETECT_SMOOTH_ALPHA,
+                fast_px=config.DETECT_FAST_PX,
+            )
+            detector = create_detector(config.DETECTOR_KIND, params=params, max_notes=max_notes + config.DETECT_EXTRA)
+        self.detector = detector
+        self.detector_kind = "yolo" if isinstance(self.detector, YoloNoteDetector) else "classic"
         self.classify_every = max(1, int(classify_every))
         self.hide_not_money = config.HIDE_NOT_MONEY
+        self.use_roi = False if self.detector_kind == "yolo" else config.USE_ROI
+        self.roi_box = config.ROI_BOX
         self._gate = _MotionGate()
         self._last_n = 0                   # số vật bộ tìm trả về ở khung trước (0 = đang rảnh)
         self._frame_no = 0
@@ -133,13 +176,27 @@ class Pipeline:
 
     def process(self, frame_bgr: np.ndarray) -> tuple[list[Detection], dict]:
         t0 = time.perf_counter()
+        h0, w0 = frame_bgr.shape[:2]
+        if self.use_roi:
+            rx1, ry1, rx2, ry2 = roi_rect(w0, h0, self.roi_box)
+            det_frame = frame_bgr[ry1:ry2, rx1:rx2]
+            off_x, off_y = rx1, ry1
+            bounds = (rx1, ry1, rx2, ry2)
+        else:
+            det_frame = frame_bgr
+            off_x, off_y = 0, 0
+            bounds = None
+        if isinstance(self.detector, ClassicNoteDetector):
+            self.detector.p.max_area_ratio = 0.80 if self.use_roi else 0.60
+            self.detector.p.area_best = 0.45 if self.use_roi else 0.30
         # Đang rảnh (khung trước không có vật nào) và cảnh không đổi -> bộ tìm chỉ chạy thưa, không chạy mọi khung.
-        moving = self._gate.moving(frame_bgr)
+        moving = self._gate.moving(det_frame)
         run = self._last_n > 0 or moving or self._frame_no % config.IDLE_DETECT_EVERY == 0
-        notes = self.detector.detect(frame_bgr) if run else []
+        raw_notes = self.detector.detect(det_frame) if run else []
+        notes = [_shift_detection(n, off_x, off_y) for n in raw_notes] if (off_x or off_y) else raw_notes
         self._last_n = len(notes)
         t1 = time.perf_counter()
-        rects = [rectify(frame_bgr, n) for n in notes]
+        rects = [rectify(frame_bgr, n, bounds=bounds) for n in notes]
         t2 = time.perf_counter()
 
         regular = self._frame_no % self.classify_every == 0
@@ -168,7 +225,11 @@ class Pipeline:
                 results[i] = res
                 v = verdicts[i]
                 v.n += 1
-                sure_not_money = res.status == "not_money" and res.confidence >= config.HIDE_NOT_MONEY_CONF
+                sure_not_money = (
+                    res.status == "not_money"
+                    and res.confidence >= config.HIDE_NOT_MONEY_CONF
+                    and not (res.runner_up[1] >= 0.25 and res.confidence < 0.70)
+                )
                 v.nm = v.nm + 1 if sure_not_money else 0
                 votable = not any(r in config.NO_VOTE_REASONS for r in rects[i].reasons)   # khung bị bỏ phiếu thì không tính
                 if res.status == "ok" and res.confidence >= config.SETTLE_CONF and votable:

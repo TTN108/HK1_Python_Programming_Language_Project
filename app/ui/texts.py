@@ -10,10 +10,11 @@ VIDEO_PLACEHOLDER = "Nhấn  ▶ Bắt đầu  để mở camera\nhoặc  Mở t
 
 # --- thẻ tổng tiền ------------------------------------------------------------
 TOTAL_TITLE = "TIỀN KHÁCH ĐƯA"
-HINT_EMPTY = "Nhân viên cầm tờ tiền yên trước camera khoảng 1 giây"
+HINT_EMPTY = "Đưa tờ tiền vào khung hình và giữ yên khoảng 0,5 giây"
 HINT_WORKING = "Đang nhận diện…"
 HINT_STABLE = "Đã ghi lượt #{n} ✓"
-HINT_UNSURE = "⚠ Có tờ chưa chắc — lượt vẫn được ghi kèm ảnh để quản lý xem"
+HINT_UNSURE = "⚠ Có tờ chưa chắc (xa / gấp / cùng màu) — đưa gần hơn hoặc mở nhẹ tờ"
+HINT_UNSURE_ONLY = "⚠ Chưa chắc mệnh giá — đưa gần camera hơn hoặc mở phẳng nhẹ tờ tiền (không ghi lượt 0 đ)"
 
 # --- danh sách tờ ---------------------------------------------------------------
 LIST_TITLE = "Chi tiết từng tờ"
@@ -37,15 +38,16 @@ BTN_STOP = "■  Dừng"
 BTN_OPEN = "Mở tệp…"
 BTN_HISTORY = "Nhật ký"
 BTN_RESET = "↺  Làm mới theo dõi"
-BTN_EXPORT = "⬇  Xuất CSV"
+BTN_EXPORT = "⬇  Xuất Excel / CSV"
 
 # --- cài đặt nhanh ------------------------------------------------------------------
 SETTINGS_TITLE = "Cài đặt nhanh"
 SETTING_MODEL = "Mô hình nhận diện"
 SETTING_CONF = "Ngưỡng tin cậy"
-SETTING_SOUND = "Đọc to khi ghi lượt"
-SETTING_TTA = "TTA (xoay 180° cho tờ khó)"
-SETTING_HIDE = "Ẩn vật không phải tiền"
+SETTING_SOUND = "Đọc to"
+SETTING_TTA = "TTA 180°"
+SETTING_HIDE = "Ẩn vật lạ"
+SETTING_ROI = "Khung ROI"
 STATUS_HIDDEN = "ẩn {n} vật không phải tiền"
 
 # --- trạng thái mô hình ------------------------------------------------------------------

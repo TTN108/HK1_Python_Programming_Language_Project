@@ -1,0 +1,134 @@
+{
+  "backbone": "mobilenet_v3_large",
+  "classes": [
+    "1000",
+    "2000",
+    "5000",
+    "10000",
+    "20000",
+    "50000",
+    "100000",
+    "200000",
+    "500000",
+    "khong_phai_tien"
+  ],
+  "val_acc": 0.9787,
+  "test_acc": 0.952,
+  "max_onnx_abs_diff": 4.0531158447265625e-06,
+  "threshold_sweep": [
+    {
+      "threshold": 0.55,
+      "coverage": 0.9832,
+      "selective_acc": 0.9866,
+      "bg_false_money_rate": 0.016
+    },
+    {
+      "threshold": 0.6,
+      "coverage": 0.9787,
+      "selective_acc": 0.987,
+      "bg_false_money_rate": 0.016
+    },
+    {
+      "threshold": 0.65,
+      "coverage": 0.969,
+      "selective_acc": 0.99,
+      "bg_false_money_rate": 0.016
+    },
+    {
+      "threshold": 0.7,
+      "coverage": 0.9624,
+      "selective_acc": 0.9921,
+      "bg_false_money_rate": 0.016
+    },
+    {
+      "threshold": 0.75,
+      "coverage": 0.9569,
+      "selective_acc": 0.9931,
+      "bg_false_money_rate": 0.016
+    },
+    {
+      "threshold": 0.8,
+      "coverage": 0.9467,
+      "selective_acc": 0.9946,
+      "bg_false_money_rate": 0.0142
+    },
+    {
+      "threshold": 0.85,
+      "coverage": 0.9335,
+      "selective_acc": 0.9962,
+      "bg_false_money_rate": 0.0089
+    },
+    {
+      "threshold": 0.9,
+      "coverage": 0.9147,
+      "selective_acc": 0.9967,
+      "bg_false_money_rate": 0.0071
+    }
+  ],
+  "webcam_bench": {
+    "money_total": 28,
+    "money_correct": 26,
+    "money_acc": 0.9286,
+    "money_per_class": {
+      "1000": {
+        "n": 3,
+        "correct": 3,
+        "accuracy": 1.0,
+        "mean_conf": 0.8568
+      },
+      "2000": {
+        "n": 3,
+        "correct": 3,
+        "accuracy": 1.0,
+        "mean_conf": 0.9703
+      },
+      "5000": {
+        "n": 3,
+        "correct": 3,
+        "accuracy": 1.0,
+        "mean_conf": 0.9603
+      },
+      "10000": {
+        "n": 3,
+        "correct": 2,
+        "accuracy": 0.6667,
+        "mean_conf": 0.8936
+      },
+      "20000": {
+        "n": 4,
+        "correct": 4,
+        "accuracy": 1.0,
+        "mean_conf": 0.9733
+      },
+      "50000": {
+        "n": 4,
+        "correct": 4,
+        "accuracy": 1.0,
+        "mean_conf": 0.9749
+      },
+      "100000": {
+        "n": 3,
+        "correct": 2,
+        "accuracy": 0.6667,
+        "mean_conf": 0.8428
+      },
+      "200000": {
+        "n": 2,
+        "correct": 2,
+        "accuracy": 1.0,
+        "mean_conf": 0.9555
+      },
+      "500000": {
+        "n": 3,
+        "correct": 3,
+        "accuracy": 1.0,
+        "mean_conf": 0.9528
+      }
+    },
+    "bg_total": 264,
+    "bg_true_not_money_ge_055": 263,
+    "bg_true_not_money_ge_055_rate": 0.9962,
+    "bg_halluc_money_ge_070": 0,
+    "bg_halluc_money_ge_070_rate": 0.0
+  }
+}
