@@ -1,0 +1,200 @@
+{
+  "model": "yolo11n",
+  "task": "single_class_banknote_detection",
+  "classes": [
+    "banknote"
+  ],
+  "imgsz": 640,
+  "dataset": {
+    "sources": {
+      "raw_data_1": {
+        "train": {
+          "images": 4585,
+          "boxes": 11454
+        },
+        "val": {
+          "images": 431,
+          "boxes": 1066
+        },
+        "test": {
+          "images": 217,
+          "boxes": 557
+        }
+      },
+      "raw_data_2": {
+        "train": {
+          "images": 1345,
+          "boxes": 1345
+        },
+        "val": {
+          "images": 384,
+          "boxes": 384
+        },
+        "test": {
+          "images": 192,
+          "boxes": 192
+        }
+      },
+      "cw_labeled_money": {
+        "train": {
+          "images": 327,
+          "boxes": 327
+        },
+        "val": {
+          "images": 28,
+          "boxes": 28
+        },
+        "test": {
+          "images": 0,
+          "boxes": 0
+        }
+      },
+      "cw_bg_person": {
+        "train": {
+          "images": 160,
+          "boxes": 0
+        },
+        "val": {
+          "images": 20,
+          "boxes": 0
+        },
+        "test": {
+          "images": 0,
+          "boxes": 0
+        }
+      },
+      "cw_bg_objects": {
+        "train": {
+          "images": 320,
+          "boxes": 0
+        },
+        "val": {
+          "images": 40,
+          "boxes": 0
+        },
+        "test": {
+          "images": 0,
+          "boxes": 0
+        }
+      }
+    },
+    "split_totals": {
+      "train": {
+        "images": 6737,
+        "boxes": 13126
+      },
+      "val": {
+        "images": 903,
+        "boxes": 1478
+      },
+      "test": {
+        "images": 409,
+        "boxes": 749
+      }
+    },
+    "train_background_ratio_pct": 7.12,
+    "roboclean_drops": {
+      "raw_data_1": {
+        "bad_line": 0,
+        "tiny_box": 5,
+        "oversize_multi_box": 0,
+        "blurry_or_blank": 29
+      },
+      "raw_data_2": {
+        "bad_line": 0,
+        "tiny_box": 0,
+        "oversize_multi_box": 0,
+        "blurry_or_blank": 1
+      }
+    }
+  },
+  "pt_val": {
+    "mAP50": 0.98948,
+    "mAP50_95": 0.83901,
+    "precision": 0.98895,
+    "recall": 0.99594
+  },
+  "pt_test": {
+    "mAP50": 0.99982,
+    "mAP50_95": 0.83789,
+    "precision": 0.99707,
+    "recall": 0.99332
+  },
+  "onnx_val_parity": {
+    "mAP50": 0.98948,
+    "mAP50_95": 0.83901,
+    "precision": 0.98895,
+    "recall": 0.99594,
+    "abs_diff_mAP50": 0.0,
+    "abs_diff_mAP50_95": 0.0
+  },
+  "onnx_runtime": {
+    "size_mb": 10.663,
+    "input_name": "images",
+    "input_shape": [
+      1,
+      3,
+      640,
+      640
+    ],
+    "output_shape": [
+      1,
+      5,
+      8400
+    ],
+    "cpu_latency_mean_ms": 105.93,
+    "cpu_latency_median_ms": 103.756
+  },
+  "webcam_bench": {
+    "conf_threshold": 0.35,
+    "iou_threshold": 0.45,
+    "money_holdout": {
+      "num_images": 28,
+      "total_gt_boxes": 28,
+      "matched_gt_boxes_iou50": 27,
+      "box_recall_iou50": 0.9643,
+      "images_with_match_iou50": 27,
+      "image_hit_rate_iou50": 0.9643,
+      "images_with_any_detection": 28,
+      "mean_matched_iou": 0.7873,
+      "missed_files": [
+        "100000_0009.jpg"
+      ]
+    },
+    "backgrounds_holdout": {
+      "num_images": 60,
+      "fp_images": 3,
+      "fp_boxes": 3,
+      "false_positive_rate": 0.05,
+      "by_category": {
+        "objects": {
+          "total": 40,
+          "fp_images": 3,
+          "fp_boxes": 3
+        },
+        "person": {
+          "total": 20,
+          "fp_images": 0,
+          "fp_boxes": 0
+        }
+      },
+      "fp_samples": [
+        [
+          "objects_obj_0070.jpg",
+          1,
+          0.374
+        ],
+        [
+          "objects_obj_0195.jpg",
+          1,
+          0.764
+        ],
+        [
+          "objects_obj_0200.jpg",
+          1,
+          0.885
+        ]
+      ]
+    }
+  }
+}
