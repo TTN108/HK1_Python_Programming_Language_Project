@@ -5,15 +5,15 @@ Giao diện chỉ cần:
 
     engine = Engine()
     engine.start_camera(0)            # hoặc start_camera("video.mp4")
-    engine.set_slot(points)           # vùng khe bỏ tiền (pixel khung gốc), chỉ đặt được một lần
+    engine.set_ca("Sáng - An")        # ca / nhân viên đang trực (ghi kèm mỗi lượt)
     out = engine.latest()             # Output mới nhất (gọi bao nhiêu lần cũng được)
     out.frame, out.state              # khung hình BGR và FrameState
-    engine.pop_donations()            # các lượt đóng góp mới (âm thanh cảm ơn, thông báo)
-    engine.dashboard()                # dữ liệu cho màn hình công khai
-    engine.export_csv(path)           # xuất nhật ký quyên góp ra CSV
-    engine.reset()                    # làm mới theo dõi tờ (KHÔNG xoá tổng quyên góp)
+    engine.pop_turns()                # các lượt vừa ghi (thông báo, đọc to)
+    engine.export_csv(path)           # xuất nhật ký ra CSV
+    engine.reset()                    # làm mới theo dõi tờ (KHÔNG xoá các lượt đã ghi)
     engine.stop()
 
+Mỗi lượt (một lần khách đưa tiền) được ghi thành một dòng nhật ký kèm ảnh, xem app/services/storage.py.
 Muốn đổi cách tìm tờ / phân loại thì sửa trong app/core, không cần đụng file này.
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ import numpy as np
 
 from app import config
 from app.core import model_registry
-from app.core.aggregator import Aggregator, Donation, FrameState
+from app.core.aggregator import Aggregator, FrameState, Turn
 from app.core.camera import Camera
 from app.core.classifier import CurrencyClassifier
 from app.core.pipeline import Pipeline
@@ -53,8 +53,8 @@ class Engine:
         self.classifier: CurrencyClassifier | None = None
         self.pipeline: Pipeline | None = None
         self.aggregator = Aggregator()
-        self.donations: "queue.SimpleQueue[Donation]" = queue.SimpleQueue()   # lượt mới cho giao diện
-        self.recent: deque = deque(maxlen=config.DASHBOARD_RECENT)
+        self.turns: "queue.SimpleQueue[Turn]" = queue.SimpleQueue()   # lượt vừa ghi, cho giao diện
+        self.ca = ""                              # ca / nhân viên đang trực
         self._session = time.strftime("%Y%m%d_%H%M%S")
         self.audit = AuditLog(self._session)      # ảnh chụp + nhật ký từng lượt (xem app/services/storage.py)
 
@@ -85,15 +85,6 @@ class Engine:
         return self._out
 
     @property
-    def slot(self):
-        """Vùng khe (None nếu chưa chọn) để giao diện vẽ."""
-        return self.aggregator.slot
-
-    @property
-    def slot_ready(self) -> bool:
-        return self.aggregator.slot is not None
-
-    @property
     def audit_error(self) -> str | None:
         """Lỗi ghi nhật ký / ảnh chụp gần nhất (None = ổn)."""
         return self.audit.error
@@ -116,35 +107,25 @@ class Engine:
             self._camera.stop()
             self._camera = None
 
-    # ------------------------------------------------------------------ khe & quyên góp
-    def set_slot(self, points) -> None:
-        """Đặt vùng khe (pixel khung gốc). Chỉ một lần, khoá tới khi chạy lại chương trình."""
-        with self._lock:
-            self.aggregator.set_slot(points)
+    # ------------------------------------------------------------------ nhật ký & ca
+    def set_ca(self, text: str) -> None:
+        """Ca / nhân viên đang trực; được ghi kèm mỗi lượt từ lúc này."""
+        self.ca = text.strip()
 
-    def pop_donations(self) -> list[Donation]:
+    def pop_turns(self) -> list[Turn]:
         out = []
         while True:
             try:
-                out.append(self.donations.get_nowait())
+                out.append(self.turns.get_nowait())
             except queue.Empty:
                 return out
 
-    def dashboard(self) -> dict:
-        """Dữ liệu cho Live Dashboard công khai (chỉ có số, không có ảnh)."""
-        with self._lock:
-            st = self.aggregator.state
-            recent = [dict(seq=d.seq, value=d.value, review=d.review,
-                           time=time.strftime("%H:%M:%S", time.localtime(d.t))) for d in self.recent]
-        return {"total": st.donated_total, "count": st.donation_count, "recent": recent,
-                "slot_ready": self.slot_ready, "running": self.running, "session": self._session}
-
     def export_csv(self, path) -> str:
-        """Xuất toàn bộ nhật ký quyên góp ra CSV. Trả đường dẫn đã ghi."""
+        """Xuất toàn bộ nhật ký (các lượt + tổng theo ca) ra CSV. Trả đường dẫn đã ghi."""
         return self.audit.export_csv(path)
 
     def reset(self) -> None:
-        """Làm mới theo dõi tờ. KHÔNG xoá tổng quyên góp và vùng khe."""
+        """Làm mới theo dõi tờ. KHÔNG xoá các lượt đã ghi."""
         with self._lock:
             self.aggregator.reset()
             self._out = Output(self._out.frame, self.aggregator.state, self._out.timings,
@@ -166,7 +147,7 @@ class Engine:
     def load_model(self, path) -> None:
         """Đổi sang mô hình khác khi đang chạy. Ném lỗi (giữ nguyên mô hình cũ) nếu nạp không được.
 
-        Giữ ngưỡng tin cậy và TTA đang chọn; làm mới theo dõi (tổng quyên góp giữ nguyên).
+        Giữ ngưỡng tin cậy và TTA đang chọn; làm mới theo dõi (các lượt đã ghi giữ nguyên).
         """
         old = self.classifier
         new = CurrencyClassifier(
@@ -233,11 +214,8 @@ class Engine:
                 timings["cam_fps"] = cam.fps
                 with self._lock:
                     state = self.aggregator.update(detections, frame)
-                for d in state.new_donations:
-                    light = self.audit.log(d, self.aggregator.slot)
-                    with self._lock:
-                        self.recent.append(light)
-                    self.donations.put(light)
+                for turn in state.new_turns:
+                    self.turns.put(self.audit.log(turn, self.ca))
                 self._out = Output(frame, state, timings, fps, frame_id)
         except Exception as exc:  # noqa: BLE001
             self._publish(frame_id, f"{type(exc).__name__}: {exc}", ended=True)

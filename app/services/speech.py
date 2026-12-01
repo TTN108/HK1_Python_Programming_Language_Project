@@ -1,8 +1,8 @@
-"""Lời cảm ơn bằng tiếng Việt (offline, qua pyttsx3). Chạy ở luồng riêng nên không làm đơ giao diện.
+"""Đọc to tổng tiền khách đưa bằng tiếng Việt (offline, qua pyttsx3). Chạy ở luồng riêng nên không làm đơ giao diện.
 
     speaker = Speaker()
-    speaker.say_thanks(50000, 1250000)   # "Cảm ơn bạn đã ủng hộ năm mươi nghìn đồng. Tổng quyên góp một triệu hai trăm năm mươi nghìn đồng"
-    speaker.enabled = False              # tắt tiếng
+    speaker.say_total(120000, 3)     # "Ba tờ. Tổng cộng một trăm hai mươi nghìn đồng"
+    speaker.enabled = False          # tắt tiếng
 
 Không cài pyttsx3 hoặc máy không có giọng đọc thì Speaker.available = False và mọi lệnh say() bị bỏ qua,
 ứng dụng vẫn chạy bình thường.
@@ -85,12 +85,9 @@ class Speaker:
                 break
         self._q.put(text)
 
-    def say_thanks(self, value: int, total: int | None = None) -> None:
-        """Cảm ơn một lượt quyên góp; có `total` thì đọc thêm tổng quyên góp tích luỹ."""
-        text = f"Cảm ơn bạn đã ủng hộ {number_to_vietnamese(value)} đồng"
-        if total:
-            text += f". Tổng quyên góp {number_to_vietnamese(total)} đồng"
-        self.say(text)
+    def say_total(self, total: int, n_notes: int) -> None:
+        self.say(f"{number_to_vietnamese(n_notes).capitalize()} tờ. "
+                 f"Tổng cộng {number_to_vietnamese(total)} đồng")
 
     def close(self) -> None:
         self._q.put(None)

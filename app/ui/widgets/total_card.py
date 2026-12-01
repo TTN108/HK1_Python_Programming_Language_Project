@@ -1,4 +1,4 @@
-"""Thẻ lớn hiển thị TỔNG QUYÊN GÓP, số lượt và dòng gợi ý trạng thái."""
+"""Thẻ lớn hiển thị TIỀN KHÁCH ĐƯA đang trong khung, số tờ và dòng gợi ý (đã ghi lượt chưa)."""
 from __future__ import annotations
 
 import customtkinter as ctk
@@ -23,19 +23,20 @@ class TotalCard(ctk.CTkFrame):
                                   text_color="#DDE6FF", anchor="w", justify="left", wraplength=340)
         self._hint.pack(anchor="w", padx=20, pady=(2, 14))
 
-    def update_state(self, state: FrameState | None, slot_ready: bool = True) -> None:
-        total = state.donated_total if state else 0
-        waiting = state.n_waiting if state else 0
-        count = f"{state.donation_count} lượt đóng góp" if state else ""
-        if waiting:
-            count += f"  ·  {waiting} tờ chờ bỏ vào khe"
-        if not slot_ready:
-            hint, color = texts.HINT_NO_SLOT, theme.WARN
-        elif waiting:
-            hint, color = texts.HINT_AWAIT_SLOT, theme.GOOD
+    def update_state(self, state: FrameState | None) -> None:
+        if state is None or not state.tracks:
+            self._set(0, "", texts.HINT_EMPTY, theme.ACCENT)
+            return
+        parts = [f"{state.n_sure} tờ được tính"]
+        if state.n_unsure:
+            parts.append(f"{state.n_unsure} chưa chắc")
+        if state.n_unsure:
+            hint, color = texts.HINT_UNSURE, theme.WARN
+        elif state.stable:
+            hint, color = texts.HINT_STABLE.format(n=state.turn_no), theme.GOOD
         else:
-            hint, color = texts.HINT_EMPTY, theme.ACCENT
-        self._set(total, count, hint, color)
+            hint, color = texts.HINT_WORKING, theme.ACCENT
+        self._set(state.total, "  ·  ".join(parts), hint, color)
 
     def _set(self, total: int, count: str, hint: str, color: str) -> None:
         key = (total, count, hint, color)

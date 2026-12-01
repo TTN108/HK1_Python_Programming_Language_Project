@@ -1,4 +1,4 @@
-"""Vẽ khung + nhãn từng tờ và vùng khe lên khung hình camera (OpenCV).
+"""Vẽ khung + nhãn từng tờ lên khung hình camera (OpenCV).
 
 cv2.putText KHÔNG vẽ được tiếng Việt có dấu nên nhãn trên ảnh chỉ dùng số và chữ không dấu;
 chữ tiếng Việt đầy đủ nằm ở danh sách bên phải (app/ui/widgets/note_list.py).
@@ -23,8 +23,6 @@ _REASON_ASCII = {
 
 
 def _label_text(v: TrackView) -> str:
-    if v.donated:
-        return f"{fmt_number(v.value)} vao khe"
     if v.status in COUNTED:
         return f"{fmt_number(v.value)}"
     if v.status == "warning":
@@ -37,7 +35,7 @@ def _label_text(v: TrackView) -> str:
 
 
 def draw_tracks(img: np.ndarray, state: FrameState, scale: float = 1.0) -> np.ndarray:
-    """Vẽ khung + nhãn từng tờ THẲNG lên img (không sao chép)."""
+    """Vẽ khung + nhãn từng tờ THẲNG lên img (không sao chép); scale = tỉ lệ img so với khung gốc."""
     h, w = img.shape[:2]
     thick = max(2, w // 420)
     fscale = max(0.55, w / 1500)
@@ -57,25 +55,4 @@ def draw_tracks(img: np.ndarray, state: FrameState, scale: float = 1.0) -> np.nd
         cv2.rectangle(img, (x0, y0 - th - 8), (x0 + tw + 12, y0 + base), color, -1)
         cv2.putText(img, text, (x0 + 6, y0 - 3), cv2.FONT_HERSHEY_SIMPLEX, fscale,
                     (20, 20, 20), 2, cv2.LINE_AA)
-    return img
-
-
-def draw_slot(img: np.ndarray, pts, locked: bool) -> np.ndarray:
-    """Vẽ vùng khe bỏ tiền THẲNG lên img. locked=False: đang chọn, hiện các điểm đã bấm."""
-    if pts is None or len(pts) == 0:
-        return img
-    p = np.round(np.asarray(pts, np.float32)).astype(np.int32).reshape(-1, 1, 2)
-    color = theme.hex_to_bgr(theme.GOOD if locked else theme.WARN)
-    thick = max(2, img.shape[1] // 420)
-    closed = locked or len(p) >= 4
-    if closed and len(p) >= 3:
-        shade = img.copy()
-        cv2.fillPoly(shade, [p], color)
-        cv2.addWeighted(shade, 0.25, img, 0.75, 0, dst=img)
-    cv2.polylines(img, [p], closed, color, thick, cv2.LINE_AA)
-    for x, y in p.reshape(-1, 2):
-        cv2.circle(img, (int(x), int(y)), thick + 3, color, -1, cv2.LINE_AA)
-    x0, y0 = int(p[:, 0, 0].min()), int(p[:, 0, 1].min())
-    cv2.putText(img, "KHE" if locked else f"chon khe {len(p)}/4", (x0, max(y0 - 8, 20)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
     return img

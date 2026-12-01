@@ -28,7 +28,7 @@ class _Row(ctk.CTkFrame):
         self._sub.grid(row=1, column=1, sticky="nw", pady=(0, 8))
 
     def refresh(self, v: TrackView) -> None:
-        key = (v.status, v.value, v.guess, round(v.confidence, 2), v.visible, v.reasons, v.donated)
+        key = (v.status, v.value, v.guess, round(v.confidence, 2), v.visible, v.reasons)
         if key == self._cache:
             return
         self._cache = key
@@ -42,13 +42,11 @@ class _Row(ctk.CTkFrame):
             title = "…"
         sub = texts.STATUS_TEXT.get(v.status, v.status)
         warn = [texts.REASON_TEXT.get(r, r) for r in v.reasons if r in config.WARNING_REASONS]
-        if v.donated:
-            sub = texts.DONATED_TEXT
-        elif warn:
+        if warn:
             sub += " (" + ", ".join(warn) + ")"
         elif v.status == "stable":
             sub += f" · {v.confidence:.0%}"
-        if not v.visible and not v.donated:
+        if not v.visible:
             sub += texts.LOST_SUFFIX
         self._bar.configure(fg_color=color)
         self._title.configure(text=title, text_color=theme.TEXT if v.visible else theme.MUTED)

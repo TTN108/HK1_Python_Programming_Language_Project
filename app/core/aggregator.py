@@ -1,4 +1,4 @@
-"""Theo dõi từng tờ qua các khung hình, bỏ phiếu mệnh giá, chống nhảy số, chốt lượt đóng góp khi tờ vào khe.
+"""Theo dõi từng tờ qua các khung hình, bỏ phiếu mệnh giá, chống nhảy số, và ghi "lượt" mỗi lần khách đưa tiền.
 
 Hợp đồng:
     update(list[Detection], frame) -> FrameState
@@ -6,9 +6,17 @@ Hợp đồng:
         'stable'    mệnh giá đã chốt bằng bỏ phiếu
         'uncertain' chưa chốt được
         'warning'   đang có cảnh báo (sát mép), chưa chốt
-    FrameState.donated_total / donation_count: tổng quyên góp tích luỹ (chỉ cộng khi tờ vào khe).
-    FrameState.n_waiting: số tờ đã nhận diện, đang chờ bỏ vào khe.
-Tờ mất tạm thời <= MAX_MISSED_FRAMES khung vẫn được giữ.
+    FrameState.total: tổng tiền các tờ 'stable' đang trong khung.
+    FrameState.new_turns: các lượt vừa được ghi ở khung này.
+
+Lượt = một lần khách đưa tiền:
+    - Tập tờ trong khung giữ nguyên TOTAL_STABLE_FRAMES khung -> ghi một lượt kèm khung hình lúc đó
+      (có tờ chưa chắc thì chờ lâu hơn, UNSURE_STABLE_FRAMES, rồi ghi lượt với cờ "cần kiểm tra").
+    - Trong cùng lượt mà có THÊM tờ (tập tờ lớn dần) -> ghi bản cập nhật rev+1 của CÙNG lượt.
+      Tờ chỉ rời đi thì không ghi gì.
+    - Không còn tờ nào trong khung RELEASE_FRAMES khung -> lượt kết thúc, bỏ mọi track còn giữ lại
+      (để tờ của khách sau không bị dính vào nhãn của khách trước).
+Tờ mất tạm thời <= MAX_MISSED_FRAMES khung vẫn được giữ nên tổng không nhảy.
 """
 from __future__ import annotations
 
@@ -32,18 +40,29 @@ COUNTED = (STATUS_STABLE,)
 
 
 @dataclass(frozen=True)
-class Donation:
-    seq: int
-    track_id: int
-    label: str | None          # None = lúc vào khe chưa nhận diện được (cần người kiểm tra)
-    value: int                 # 0 nếu label là None
+class TurnNote:
+    value: int                 # 0 = tờ chưa chắc
     confidence: float
-    t: float                   # time.time() lúc vào khe
-    total_after: int           # tổng quyên góp tích luỹ sau lượt này
-    review: bool               # True = cần nhân viên kiểm tra
     corners: np.ndarray = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class Turn:
+    turn: int                  # số lượt (mỗi lần khách đưa tiền)
+    rev: int                   # bản cập nhật trong cùng lượt (1 = lần đầu)
+    notes: tuple[TurnNote, ...]
+    total: int                 # tổng các tờ đã chắc ở bản này
+    t: float                   # time.time()
     snapshot: np.ndarray | None = field(default=None, repr=False, compare=False)
     snapshot_file: str = ""
+
+    @property
+    def n_unsure(self) -> int:
+        return sum(1 for n in self.notes if n.value == 0)
+
+    @property
+    def review(self) -> bool:  # có tờ chưa chắc: quản lý nên xem ảnh
+        return self.n_unsure > 0
 
 
 @dataclass
@@ -60,10 +79,14 @@ class _Track:
     locked: str | None = None       # nhãn đã khoá, giữ suốt lượt
     conflict: int = 0               # số phiếu liên tiếp trái với nhãn đã khoá
     angle: float | None = None      # hướng cạnh dài ở khung trước (độ, mod 180)
-    in_slot: int = 0                # số khung liên tiếp tâm tờ nằm trong khe
-    last_in: bool = False           # khung thấy gần nhất có nằm trong khe không
-    counted: bool = False           # đã cộng vào quyên góp (mỗi tờ một lần)
-    snap: np.ndarray | None = None  # khung hình gần nhất thấy tờ (để chụp ảnh nhật ký)
+
+
+@dataclass
+class _OpenTurn:
+    no: int
+    ids: frozenset                  # các track đã thuộc lượt (bản lớn nhất)
+    rev: int
+    sig: tuple                      # chữ ký của bản đã ghi gần nhất
 
 
 @dataclass(frozen=True)
@@ -79,16 +102,20 @@ class TrackView:
     visible: bool              # False = đang mất tạm thời
     guess: str | None
     guess_conf: float
-    donated: bool = False      # đã cộng vào quyên góp
+    disputed: bool = False     # đã khoá nhãn nhưng đang có phiếu trái chiều (chưa nên tin)
 
 
 @dataclass(frozen=True)
 class FrameState:
     tracks: list[TrackView]
-    n_waiting: int             # số tờ đã chốt mệnh giá, chưa bỏ vào khe
-    donated_total: int = 0     # TỔNG QUYÊN GÓP tích luỹ
-    donation_count: int = 0
-    new_donations: tuple = ()  # các lượt vừa chốt ở khung này
+    total: int                 # tổng các tờ 'stable' đang trong khung
+    n_sure: int                # số tờ đã chắc
+    n_unsure: int              # số tờ chưa chắc (uncertain / warning / đang bị nghi nhầm)
+    stable: bool               # tập tờ đã giữ nguyên đủ số khung (lượt đã được ghi)
+    turn_no: int = 0           # số lượt đang mở (0 = chưa có)
+    turn_count: int = 0        # số lượt đã ghi kể từ lúc mở app
+    session_total: int = 0     # tổng các lượt đã ghi (mỗi lượt lấy bản cập nhật mới nhất)
+    new_turns: tuple = ()      # các lượt vừa ghi ở khung này
 
 
 def _poly_iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -102,10 +129,14 @@ class Aggregator:
     def __init__(self):
         self._tracks: list[_Track] = []
         self._next_id = 1
-        self._slot: np.ndarray | None = None   # vùng khe (khoá sau lần đặt đầu tiên)
-        self._donated_total = 0                # KHÔNG xoá trong reset()
-        self._donation_count = 0
-        self.state: FrameState = self._build_state()
+        self._empty_frames = 0
+        self._stable_frames = 0
+        self._last_sig: tuple | None = None
+        self._stable = False
+        self._turn: _OpenTurn | None = None
+        self._turn_no = 0
+        self._turn_totals: dict[int, int] = {}       # số lượt -> tổng của bản mới nhất (KHÔNG xoá trong reset())
+        self.state: FrameState = self._build_state([], ())
 
     # ------------------------------------------------------------------ API
     def update(self, detections: Sequence[Detection], frame: np.ndarray | None = None) -> FrameState:
@@ -118,81 +149,68 @@ class Aggregator:
             t.missed = 0
             t.age += 1
             self._apply(t, detections[di])
-            t.snap = frame
         for ti, t in enumerate(self._tracks):
             if ti not in matched_t:
                 t.missed += 1
-        # tờ đã cộng mà mất dấu thì bỏ ngay: không để dính sang tờ kế tiếp
         self._tracks = [t for t in self._tracks
-                        if t.missed <= (config.MAX_MISSED_LOCKED if t.locked else config.MAX_MISSED_FRAMES)
-                        and not (t.counted and t.missed)]
+                        if t.missed <= (config.MAX_MISSED_LOCKED if t.locked else config.MAX_MISSED_FRAMES)]
         for di, d in enumerate(detections):
             if di not in matched_d:
                 t = _Track(self._next_id, d.box, d.corners)
                 self._next_id += 1
                 self._apply(t, d)
-                t.snap = frame
                 self._tracks.append(t)
 
-        self.state = self._build_state(self._check_slot())
+        visible = any(t.missed == 0 for t in self._tracks)
+        self._empty_frames = 0 if visible else self._empty_frames + 1
+        if self._empty_frames >= config.RELEASE_FRAMES:    # tiền đã rời khung: hết lượt
+            self._tracks, self._turn = [], None
+            self._stable_frames, self._last_sig, self._stable = 0, None, False
+        views = self._views()
+        new = self._advance(views, frame)
+        self.state = self._build_state(views, new)
         return self.state
 
     def reset(self) -> None:
-        """Xoá các track đang theo dõi. KHÔNG xoá tổng quyên góp và vùng khe."""
-        self._tracks = []
-        self.state = self._build_state()
+        """Xoá các track đang theo dõi và lượt đang mở. KHÔNG xoá các lượt đã ghi (tổng của phiên)."""
+        self._tracks, self._turn = [], None
+        self._empty_frames, self._stable_frames, self._last_sig, self._stable = 0, 0, None, False
+        self.state = self._build_state([], ())
 
-    # ------------------------------------------------------------ khe quyên góp
-    @property
-    def slot(self) -> np.ndarray | None:
-        return self._slot
-
-    def set_slot(self, points) -> None:
-        """Đặt vùng khe (>= 3 điểm, pixel của khung gốc). Chỉ đặt được MỘT lần, khoá tới khi chạy lại chương trình."""
-        if self._slot is not None:
-            raise RuntimeError("Vùng khe đã khoá; muốn đổi phải chạy lại chương trình")
-        pts = np.asarray(points, np.float32).reshape(-1, 2)
-        if len(pts) < 3 or cv2.contourArea(pts) <= 0:
-            raise ValueError("Vùng khe cần ít nhất 3 điểm không thẳng hàng")
-        self._slot = pts
-
-    def _in_slot(self, corners: np.ndarray) -> bool:
-        c = np.asarray(corners, np.float32).mean(axis=0)
-        return cv2.pointPolygonTest(self._slot, (float(c[0]), float(c[1])), True) >= -config.SLOT_MARGIN_PX
-
-    def _check_slot(self) -> tuple[Donation, ...]:
-        """Tờ nào vừa được bỏ vào khe thì chốt một lượt. Mỗi track chỉ cộng một lần."""
-        if self._slot is None:
+    # ------------------------------------------------------------ lượt
+    def _advance(self, views: list[TrackView], frame: np.ndarray | None) -> tuple[Turn, ...]:
+        """Cập nhật bộ đếm ổn định; ghi lượt khi tập tờ vừa đủ ổn định."""
+        grace = {t.id for t in self._tracks if t.missed <= config.PRESENT_GRACE_FRAMES}
+        present = [v for v in views if v.id in grace]       # tờ đang có mặt (cho phép chớp tắt vài khung)
+        sure_ids = {v.id for v in present if v.status in COUNTED and not v.disputed}
+        n_unsure = len(present) - len(sure_ids)
+        sig = (tuple(sorted(v.value for v in present if v.id in sure_ids)), n_unsure)
+        if present:
+            self._stable_frames = self._stable_frames + 1 if sig == self._last_sig else 1
+        else:
+            self._stable_frames = 0
+        self._last_sig = sig
+        need = config.UNSURE_STABLE_FRAMES if n_unsure else config.TOTAL_STABLE_FRAMES
+        self._stable = bool(present) and self._stable_frames >= need
+        if not present or self._stable_frames != need:
             return ()
-        out = []
-        for t in self._tracks:
-            if t.counted:
-                continue
-            if t.missed == 0:
-                t.last_in = self._in_slot(t.corners)
-                t.in_slot = t.in_slot + 1 if t.last_in else 0
-            if t.age < config.SLOT_MIN_AGE:
-                continue
-            if config.SLOT_MODE == "tray":           # tờ nằm trong vùng khay đủ lâu
-                hit = t.in_slot >= config.SLOT_DWELL_FRAMES
-            else:                                    # "drop": tờ biến mất ngay tại khe = đã rơi xuống thùng
-                hit = t.missed == config.SLOT_LOST_FRAMES and t.last_in
-            if not hit:
-                continue
-            v = self._view(t)
-            known = v.status in COUNTED
-            if v.status == STATUS_NOT_MONEY or (not known and config.SLOT_MODE == "tray"):
-                continue                             # vật lạ không tính; (tray) chưa chốt nhãn thì chờ tiếp
-            out.append(self._commit(t, v, known))
-        return tuple(out)
 
-    def _commit(self, t: _Track, v: TrackView, known: bool) -> Donation:
-        t.counted = True
-        value = v.value if known else 0              # chưa nhận diện: vẫn ghi lượt, value 0, đánh dấu review
-        self._donated_total += value
-        self._donation_count += 1
-        return Donation(self._donation_count, t.id, v.label if known else None, value, v.confidence,
-                        time.time(), self._donated_total, not known, t.corners.copy(), t.snap)
+        ids = frozenset(v.id for v in present)
+        cur = self._turn
+        if cur is not None and ids < cur.ids:                # chỉ có tờ rời đi: không phải sự kiện mới
+            return ()
+        if cur is not None and ids >= cur.ids:               # thêm tờ (hoặc đổi nội dung) trong cùng lượt
+            if ids == cur.ids and sig == cur.sig:            # chớp tắt rồi quay lại y nguyên: không ghi lại
+                return ()
+            no, rev = cur.no, cur.rev + 1
+        else:                                                # lượt mới
+            self._turn_no += 1
+            no, rev = self._turn_no, 1
+        self._turn = _OpenTurn(no, ids, rev, sig)
+        notes = tuple(TurnNote(v.value if v.id in sure_ids else 0, v.confidence, v.corners.copy()) for v in present)
+        total = sum(n.value for n in notes)
+        self._turn_totals[no] = total
+        return (Turn(no, rev, notes, total, time.time(), frame),)
 
     # ------------------------------------------------------------ nội bộ
     def _apply(self, t: _Track, d: Detection) -> None:
@@ -226,8 +244,6 @@ class Aggregator:
     def _match(self, dets: Sequence[Detection]) -> list[tuple[int, int]]:
         pairs = []
         for ti, t in enumerate(self._tracks):
-            if t.counted and t.missed:                      # tờ đã cộng và đang mất dấu: không ghép với tờ mới
-                continue
             long_side = max(t.box[2] - t.box[0], t.box[3] - t.box[1], 1.0)
             tc = np.array([(t.box[0] + t.box[2]) / 2, (t.box[1] + t.box[3]) / 2])
             t_area = cv2.contourArea(t.corners.astype(np.float32))
@@ -283,10 +299,14 @@ class Aggregator:
         else:
             status, value = STATUS_STABLE, config.class_to_value(label)
         return TrackView(t.id, t.box, t.corners, label, value, status, share, t.reasons,
-                         t.missed == 0, t.guess, t.guess_conf, t.counted)
+                         t.missed == 0, t.guess, t.guess_conf, bool(t.locked and t.conflict))
 
-    def _build_state(self, new: tuple = ()) -> FrameState:
+    def _views(self) -> list[TrackView]:
         views = sorted((self._view(t) for t in self._tracks), key=lambda v: v.box[0])
-        views = [v for v in views if v.status != STATUS_NOT_MONEY]      # không đưa vật "không phải tiền" ra giao diện
-        waiting = [v for v in views if v.status in COUNTED and not v.donated]
-        return FrameState(views, len(waiting), self._donated_total, self._donation_count, new)
+        return [v for v in views if v.status != STATUS_NOT_MONEY]      # không đưa vật "không phải tiền" ra giao diện
+
+    def _build_state(self, views: list[TrackView], new: tuple) -> FrameState:
+        sure = [v for v in views if v.status in COUNTED]
+        return FrameState(views, sum(v.value for v in sure), len(sure), len(views) - len(sure), self._stable,
+                          self._turn.no if self._turn else 0, len(self._turn_totals),
+                          sum(self._turn_totals.values()), new)

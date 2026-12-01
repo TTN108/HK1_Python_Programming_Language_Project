@@ -61,13 +61,13 @@ REJECT_RECHECK = 4          # vật đã ẩn chỉ được kiểm tra lại m�
 # ----------------------------------------------------------------------------
 # Số tờ mỗi lượt
 # ----------------------------------------------------------------------------
-MAX_NOTES = 5               # kiosk: thường chỉ một tờ mỗi lần; ít ứng viên = bộ tìm và bộ phân loại nhẹ hơn
+MAX_NOTES = 4               # số tờ tối đa theo dõi cùng lúc (khách thường đưa 1-3 tờ); ít hơn = máy yếu nhẹ hơn
 
 # ----------------------------------------------------------------------------
 # Nắn phẳng & chất lượng khung
 # ----------------------------------------------------------------------------
 MIN_AREA_RATIO = 0      # tờ chiếm ít hơn tỉ lệ này của khung -> "too_small" (không phân loại)
-MIN_SHARPNESS = 10.0        # phương sai Laplacian của ảnh nắn phẳng; thấp hơn -> "blur"
+MIN_SHARPNESS = 20.0        # phương sai Laplacian của ảnh nắn phẳng; thấp hơn -> "blur"
 EDGE_MARGIN_PX = 0          # góc cách mép khung ít hơn số này -> "cut_by_edge"
 
 # Các lý do chất lượng, chia hai nhóm:
@@ -138,8 +138,8 @@ TRACK_MIN_IOU = 0.20        # ghép track theo IoU tối thiểu
 TRACK_MAX_CENTER_DIST = 0.60  # hoặc khoảng cách tâm tối đa (tỉ lệ so với cạnh dài của tờ)
 VOTE_WEIGHT_MIN = 0.20      # trọng số phiếu thấp nhất
 LOCK_RATIO = 0.80           # đồng thuận ≥ mức này thì khoá nhãn của tờ trong cả lượt
-MAX_MISSED_LOCKED = 70  # tờ đã khoá mất tạm thời tới số khung này vẫn giữ (còn tờ chưa khoá vẫn dùng MAX_MISSED_FRAMES)
-ROT_SKIP_DEG = 90.0              # tờ xoay quá số độ này giữa 2 khung -> khung đó không bỏ phiếu
+MAX_MISSED_LOCKED = 90  # tờ đã khoá mất tạm thời tới số khung này vẫn giữ (còn tờ chưa khoá vẫn dùng MAX_MISSED_FRAMES)
+ROT_SKIP_DEG = 12.0              # tờ xoay quá số độ này giữa 2 khung -> khung đó không bỏ phiếu
 LOCK_OVERRIDE_VOTES = 12         # cần chừng này phiếu LIÊN TIẾP nhãn khác mới đổi nhãn đã khoá
 TRACK_MAX_CENTER_DIST_LOST = 1.2 # tờ đã khoá đang mất tạm thời: ghép lại rộng hơn (bình thường 0.60)
 
@@ -150,18 +150,15 @@ SOUND_ENABLED = True
 
 
 # ----------------------------------------------------------------------------
-# Trạm quyên góp (Hướng 3)
+# Quầy thu ngân: ghi "lượt" mỗi lần khách đưa tiền
 # ----------------------------------------------------------------------------
-SLOT_MODE = "drop"           # "drop": tờ biến mất ngay tại khe = rơi xuống thùng | "tray": tờ nằm trong vùng khay đủ lâu
-SLOT_MARGIN_PX = 20          # tâm tờ cách vùng khe tối đa chừng này px vẫn tính là "trong khe"
-SLOT_MIN_AGE = 6             # tờ phải được theo dõi ít nhất chừng này khung (loại vật lướt qua)
-SLOT_LOST_FRAMES = 4         # (drop) tờ mất chừng này khung khi vị trí cuối trong khe -> chốt; PHẢI <= MAX_MISSED_FRAMES
-SLOT_DWELL_FRAMES = 8        # (tray) tâm tờ nằm trong vùng liên tiếp chừng này khung -> chốt
-SNAPSHOT_QUALITY = 90
-SNAPSHOT_CROP = True         # cắt ảnh nhật ký quanh khe + tờ (nhỏ hơn, ít lộ người xung quanh)
-SNAPSHOT_PAD_PX = 60
-AUDIT_LOG_PATH = OUTPUT_DIR / "nhat_ky_quyen_gop.jsonl"
-DASHBOARD_RECENT = 10        # số lượt gần nhất đưa vào engine.dashboard()
+TOTAL_STABLE_FRAMES = 12     # tập tờ giữ nguyên chừng này khung -> ghi một lượt (nhân viên cầm tờ yên khoảng 0,4 giây)
+UNSURE_STABLE_FRAMES = 24    # có tờ chưa chắc: chờ lâu hơn rồi vẫn ghi lượt, đánh dấu "cần kiểm tra" kèm ảnh
+RELEASE_FRAMES = 15          # không thấy tờ nào chừng này khung -> hết lượt (bỏ luôn các track còn giữ)
+PRESENT_GRACE_FRAMES = 3     # tờ chớp tắt (mất) tới chừng này khung vẫn coi là còn trong lượt
+SNAPSHOT_QUALITY = 90        # chất lượng ảnh chụp mỗi lượt (JPEG)
+AUDIT_LOG_PATH = OUTPUT_DIR / "nhat_ky_thu_ngan.jsonl"   # nhật ký: mỗi dòng một lượt (chỉ ghi thêm)
+MANAGER_PIN = ""             # mã quản lý để mở cửa sổ Nhật ký ("" = không hỏi mã)
 CAMERA_RECONNECT_TRIES = 10  # webcam đứt: thử nối lại chừng này lần
 CAMERA_RECONNECT_WAIT = 1.0  # giây giữa hai lần thử
 
