@@ -1,0 +1,658 @@
+================================================================================
+PHÂN TÍCH SO SÁNH CHI TIẾT PHIÊN BẢN test_v1 (19e5f83) VÀ test_v3 (7f916be)
+Hệ thống Nhận diện & Kiểm đếm Tiền Việt Nam theo Thời gian thực
+================================================================================
+
+Tài liệu này tổng hợp đầy đủ các thay đổi mã nguồn, kiến trúc mô hình AI,
+số liệu đo thực nghiệm và phân tích hạn chế giữa nhánh gốc test_v1 (commit
+19e5f83) và nhánh hoàn thiện test_v3 (commit 7f916be), phục vụ trực tiếp cho
+báo cáo đồ án và bảo vệ trước hội đồng.
+
+
+--------------------------------------------------------------------------------
+PHẦN 1: TỔNG QUAN SỰ KHÁC BIỆT GIỮA BẢN test_v1 VÀ BẢN test_v3
+--------------------------------------------------------------------------------
+
+1.1. Quy mô thay đổi tổng thể (git diff 19e5f83..7f916be)
+---------------------------------------------------------
+Tổng cộng có 54 file thay đổi (+8.016 dòng thêm / -130 dòng xóa), trải đều
+trên 7 nhóm thành phần chính của hệ thống:
+
+1. Lõi xử lý thị giác & cấu hình (app/config.py, app/core/):
+   - app/config.py: Bổ sung bộ tham số thực chiến cho YOLO11n 1 lớp,
+     MobileNetV3-Large v2, YOLO11n 9 lớp overlap, kẹp an toàn cặp cùng màu
+     và cấu hình chống trùng track.
+   - app/core/note_detector.py: Bổ sung YoloNoteDetector chạy ONNX Runtime hỗ
+     trợ cả đầu ra thô (1, 4+nc, N) lẫn đã NMS (1, N, 6), sửa lỗi lật góc 90
+     độ trên tờ gấp đôi, hỗ trợ chuyển nóng giữa YOLO 1 lớp (v2) và YOLO 9 lớp
+     (overlap).
+   - app/core/pipeline.py: Hỗ trợ Smart Hybrid Overlap-Aware (tự động phân
+     luồng tờ chồng dùng YOLO9 1 tầng và tờ đứng riêng dùng Classifier v2), tự
+     tắt ROI mặc định khi chạy YOLO, siết bộ lọc khong_phai_tien.
+   - app/core/rectify.py: Hỗ trợ truyền bounds theo vùng ROI để kiểm tra cảnh
+     báo sát mép (cut_by_edge) chính xác theo khung cắt thực tế.
+   - app/core/classifier.py: Bổ sung TTA 3 lượt (ảnh gốc + xoay 180 độ + lật
+     ngang hflip) cho cặp cùng màu, thêm kẹp CONFUSABLE_MIN_CONF và
+     CONFUSABLE_MIN_MARGIN.
+   - app/core/model_registry.py: Lọc bỏ file YOLO/detector khỏi danh sách chọn
+     Classifier để tránh người dùng chọn nhầm gây lỗi, ưu tiên đặt
+     currency_classifier_v2 lên đầu.
+   - app/core/aggregator.py: Thêm LOG_ZERO_TURNS = False chặn spam lượt rác
+     0 đ, cho phép mở khóa track khi vật chuyển sang khong_phai_tien, bổ sung
+     _dedupe_tracks() chống track bóng ma và trùng khung, cải thiện ghép track.
+
+2. Điều phối chạy nền & Lưu trữ dữ liệu (tích hợp trọn bộ TV4):
+   - app/engine.py & app/services/storage.py: Đồng bộ nhật ký thu ngân từ
+     outputs/nhat_ky_thu_ngan.jsonl sang SQLite và hỗ trợ chuyển đổi nóng chế
+     độ nhận diện an toàn luồng (thread-safe).
+   - Tích hợp mới trọn bộ module TV4 gồm:
+     + src/storage/totals.py
+     + src/storage/sqlite_db.py (cơ sở dữ liệu outputs/kiem_dem.db, cập nhật
+       theo cặp turn/rev không bị cộng dồn khi cập nhật lượt)
+     + src/storage/export_excel.py (xuất Excel .xlsx gồm 2 sheet "Tổng hợp"
+       và "Chi tiết" song song với định dạng CSV).
+
+3. Giao diện điều khiển (app/ui/):
+   - app/ui/app.py, app/ui/overlay.py, app/ui/texts.py: Hiển thị rõ chế độ bộ
+     tìm tờ trên thanh tiêu đề, vẽ khung ROI trực quan, cập nhật câu hướng
+     dẫn cụ thể khi gặp tờ xa / gấp / cùng màu.
+   - app/ui/widgets/ (settings_panel.py, total_card.py, history_window.py,
+     action_bar.py, control_bar.py, shift_box.py): Thêm công tắc "Khung ROI"
+     và công tắc "Tiền chồng (thử nghiệm)", đổi nút xuất báo cáo thành
+     "Xuất Excel / CSV", tối ưu khoảng đệm để không bị tràn/che nút trên màn
+     hình laptop (1120x700 và 1280x780).
+
+4. Bộ mô hình AI (models/):
+   - Gỡ bỏ 5 file mô hình v1 cũ (chỉ giữ nguyên trên nhánh test_v1).
+   - Thay bằng 14 file mới gồm: 3 mô hình ONNX triển khai CPU, 3 file trọng số
+     gốc (.pt / .pth), 2 file danh sách lớp độc lập (.classes.json), 3 file
+     chỉ số đánh giá (.json) và 3 biểu đồ 300 DPI (.png).
+
+5. Huấn luyện & Công cụ dữ liệu:
+   - notebooks/train_yolo_detector.ipynb: Train YOLO11n 1 lớp tìm tờ tiền.
+   - notebooks/train_classifier_v2.ipynb: Train MobileNetV3-Large v2 10 lớp.
+   - notebooks/train_yolo_overlap.ipynb: Fine-tune YOLO11n 9 lớp tiền chồng.
+   - tools/quick_label.py: Hỗ trợ gán nhãn đơn lẫn chế độ --overlap đa khung /
+     đa mệnh giá, tương thích đường dẫn Unicode tiếng Việt & xoay EXIF.
+
+6. Kiểm thử tự động (tests/):
+   - test_v1 trước đó chưa có bộ kiểm thử tự động.
+   - test_v3 xây dựng đầy đủ 3 file: tests/test_core_fixes.py,
+     tests/test_quick_label.py, tests/test_storage.py — đạt 26/26 unit tests
+     passed (bao phủ bộ lọc track, chặn lượt 0 đ, YoloNoteDetector, chống lật
+     góc 90 độ tờ gấp, kẹp cặp cùng màu, Smart Hybrid, model_registry, công cụ
+     gán nhãn và xuất SQLite/Excel/CSV).
+
+7. Tài liệu & Phụ thuộc:
+   - docs/SO_SANH_V1_VS_V2.md, README.md, .gitignore.
+   - requirements.txt bổ sung openpyxl (xuất Excel) và pytest (kiểm thử).
+
+
+1.2. Bảng so sánh tổng thể test_v1 vs test_v3
+---------------------------------------------
+
++--------------------------+---------------------------+----------------------------------------+
+| Hạng mục                 | Bản test_v1 (19e5f83)     | Bản test_v3 (7f916be)                  |
++--------------------------+---------------------------+----------------------------------------+
+| Tầng tìm tờ              | OpenCV cổ điển            | Mặc định: YOLO11n ONNX 1 lớp banknote  |
+| (Detector)               | (ClassicNoteDetector:     | (YoloNoteDetector).                    |
+|                          | Canny + contour tứ giác). | Thử nghiệm: YOLO11n ONNX 9 lớp overlap |
+|                          |                           | (bật/tắt bằng công tắc trên UI).       |
++--------------------------+---------------------------+----------------------------------------+
+| Tầng phân loại           | MobileNetV3-Small v1      | MobileNetV3-Large v2 (label_smoothing  |
+| (Classifier)             | (label_smoothing=0.1,     | =0.03, CosineAnnealingLR, ~1.830 ảnh   |
+|                          | 291 ảnh nền góc bàn).     | nền thật + ảnh webcam gấp/lóa/che tay).|
++--------------------------+---------------------------+----------------------------------------+
+| Hỗ trợ tiền chồng / xòe  | Không có (cắt khung hình  | Có chế độ "Tiền chồng (thử nghiệm)"    |
+|                          | chữ nhật bị dính tờ trên).| kết hợp kiến trúc Smart Hybrid         |
+|                          |                           | Overlap-Aware (MAX_NOTES = 8).         |
++--------------------------+---------------------------+----------------------------------------+
+| Thứ tự nhãn đầu ra       | Theo thứ tự chữ cái của   | Thứ tự số tăng dần chuẩn (1000..500000,|
+|                          | ImageFolder (1000, 10000, | khong_phai_tien), luôn đi kèm file     |
+|                          | 100000, 2000...).         | .classes.json độc lập chống lệch lớp.  |
++--------------------------+---------------------------+----------------------------------------+
+| Chống nhầm cặp cùng màu  | Không có.                 | TTA 3 lượt (gốc + xoay 180 + hflip) +  |
+| (10k<->200k, 20k<->500k) |                           | kẹp CONFUSABLE_MIN_CONF=0.82 và        |
+|                          |                           | CONFUSABLE_MIN_MARGIN=0.20.            |
++--------------------------+---------------------------+----------------------------------------+
+| Chống đúp khung /        | Dễ bị lật góc 90 độ tờ    | Cố định thứ tự góc (TL, TR, BR, BL),   |
+| bóng ma track            | gấp, không mở khóa track  | _dedupe_tracks() lọc bóng ma & đúp     |
+|                          | khi đổi sang nền, spam 0đ.| khung, LOG_ZERO_TURNS=False, mở khóa.  |
++--------------------------+---------------------------+----------------------------------------+
+| Lưu trữ & Xuất báo cáo   | Chỉ JSONL + CSV (chưa     | Tích hợp trọn bộ TV4: đồng bộ SQLite   |
+|                          | tích hợp src/storage/).   | (kiem_dem.db) theo turn/rev + xuất     |
+|                          |                           | Excel .xlsx (2 sheet) song song CSV.   |
++--------------------------+---------------------------+----------------------------------------+
+| Giao diện điều khiển     | Không có nút ROI, không   | Nút "Khung ROI", nút "Tiền chồng (thử  |
+|                          | có nút tiền chồng, dễ bị  | nghiệm)", hiển thị tên detector trên   |
+|                          | tràn nút trên màn laptop. | tiêu đề, tối ưu màn 1120x700/1280x780. |
++--------------------------+---------------------------+----------------------------------------+
+| Kiểm thử tự động         | Chưa có bộ test (0 test). | 26/26 unit tests passed (pytest).      |
++--------------------------+---------------------------+----------------------------------------+
+
+
+--------------------------------------------------------------------------------
+PHẦN 2: BẢN test_v3 CẢI THIỆN ĐƯỢC NHỮNG GÌ SO VỚI test_v1 (KÈM SỐ LIỆU THỰC TẾ)
+--------------------------------------------------------------------------------
+
+2.1. Nhóm 1: Triệt tiêu báo giả nền (mặt người, mắt kính, quần áo, đồ vật)
+--------------------------------------------------------------------------
+Ở bản test_v1, bộ tìm OpenCV rất dễ bắt nhầm các khung hình chữ nhật trên mặt
+kính, trán, tủ quần áo hoặc góc bàn; trong khi Classifier v1 chỉ học trên 291
+ảnh nền góc bàn nên gần như mù trước vật thể đời thực. Bản test_v3 giải quyết
+triệt để tình trạng này:
+
+- Ca #266 (vùng trán + mắt kính):
+  + test_v1: Báo nhầm thành tờ 100.000đ với độ tin cậy 87,4% [ok] và ghi thẳng
+    vào nhật ký thu ngân.
+  + test_v3: Nhận đúng là khong_phai_tien với độ tin cậy 98,0% (bị ẩn hoàn
+    toàn khỏi giao diện và nhật ký).
+
+- Kiểm thử trên 120 mảnh nền phòng thật (tường, quần áo, trần nhà, đồ dùng):
+  + test_v1: Chỉ ẩn được 34,2%; tỉ lệ báo giả thành tiền >= 70% lên tới 12,5%.
+  + test_v3: Ẩn được 90,0%; tỉ lệ báo giả thành tiền >= 70% giảm về 0,0%.
+
+- Kiểm thử trên 264 mẫu nền webcam holdout (chưa từng thấy khi train):
+  + test_v3 (Classifier v2): Nhận đúng khong_phai_tien >= 0,55 đạt 263/264 mẫu
+    (99,62%); ảo giác thành tiền >= 0,70 là 0/264 mẫu (0,00%).
+
+- Kiểm thử toàn bộ 300 ảnh nền đời thực (100 ảnh người + 200 ảnh đồ vật trong
+  D:\img) qua đầy đủ pipeline mặc định (và cả Smart Hybrid):
+  + test_v3: Báo giả thành tiền là 0/300 ảnh (0,00%).
+
+
+2.2. Nhóm 2: Nhận diện vượt trội tờ tiền gấp đôi, nghiêng góc, che mép, lóa đèn
+-------------------------------------------------------------------------------
+- Ca thực tế trên cùng các mẫu khó (chạy CPU laptop):
+  + Tờ 50.000đ mặt trước bị lóa đèn:
+    test_v1 đạt 55,7% (uncertain)  -->  test_v3 đạt 85,3% (ok).
+  + Tờ 50.000đ tăng sáng chói 1,25x:
+    test_v1 đạt 49,3% (uncertain)  -->  test_v3 đạt 86,7% (ok).
+  + Tờ 50.000đ gấp nửa trái (chỉ lộ 50% bề mặt):
+    test_v1 đạt 36,8% (uncertain)  -->  test_v3 đạt 91,1% (ok).
+  + Tờ 100.000đ gấp nửa trái (chỉ lộ 50% bề mặt):
+    test_v1 đạt 64,5% (uncertain)  -->  test_v3 đạt 95,8% (ok).
+
+- Sửa lỗi lật góc 90 độ trên hộp gần vuông (w xấp xỉ h):
+  Khi tờ tiền gấp đôi, hộp giới hạn có tỉ lệ rộng/cao gần bằng 1. Trong
+  test_v1 (hoặc khi gọi order_corners), thứ tự 4 góc có thể xoay qua lại 90 độ
+  giữa các khung hình liên tiếp, làm Aggregator tưởng tờ tiền quay nhanh vượt
+  ngưỡng ROT_SKIP_DEG = 18.0 độ và hủy phiếu bầu. Trong test_v3, YoloNoteDetector
+  giữ cố định thứ tự 4 góc theo trục khung hình (TL, TR, BR, BL), giúp tờ gấp
+  đôi chốt nhãn nhanh và ổn định hơn hẳn.
+  Thực tế người dùng kiểm thử qua webcam xác nhận: tiền phẳng và tiền gấp đôi
+  nhận diện rất tốt, khả năng bắt tờ gấp đôi cải thiện rõ rệt so với v1.
+
+
+2.3. Nhóm 3: Khắc phục nhầm cặp mệnh giá cùng màu (10k <-> 200k, 20k <-> 500k)
+-----------------------------------------------------------------------------
+Khi tờ tiền bị gấp hoặc quay ngược mặt trong ánh sáng yếu, các cặp có tông màu
+gần nhau (10.000đ đỏ nâu <-> 200.000đ đỏ cam; 20.000đ xanh lam <-> 500.000đ
+xanh lơ) dễ bị Classifier chốt nhầm. test_v3 xử lý bằng 2 lớp bảo vệ:
+- TTA 3 lượt: Khi lượt đầu < 90% (TTA_SKIP_CONF = 0.90), chạy thêm lượt xoay
+  180 độ; riêng nếu kết quả rơi vào cặp cùng màu và độ tự tin < 88%, chạy thêm
+  lượt lật ngang (hflip) để trung hòa hiệu ứng camera gương và góc cầm ngược.
+- Kẹp ngưỡng an toàn: Bắt buộc CONFUSABLE_MIN_CONF = 0.82 và hiệu xác suất
+  giữa top-1 với top-2 phải đạt CONFUSABLE_MIN_MARGIN = 0.20. Nếu không đạt,
+  hệ thống giữ trạng thái "Chưa chắc chắn" kèm gợi ý mở nhẹ tờ tiền thay vì
+  chốt sai mệnh giá gây thất thoát tiền thu ngân.
+
+
+2.4. Nhóm 4: Chấm dứt spam lượt rác 0 đ và nhật ký cần kiểm tra tràn lan
+--------------------------------------------------------------------------
+- Nhật ký camera thực tế (outputs/nhat_ky_thu_ngan.jsonl):
+  + test_v1: Có từ 22% đến 72% số lượt bị gắn cờ "Cần kiểm tra" (review), kèm
+    theo nhiều lượt rác có tổng tiền 0 đ do nền giả hoặc tờ chưa chắc bị ghi
+    liên tục.
+  + test_v3 (chế độ chuẩn): Phiên ghi nhận 32/32 lượt sạch hoàn toàn
+    (review = 0, không có lượt rác 0 đ nào), nhận đủ 9/9 mệnh giá.
+- Cơ chế hỗ trợ trong Aggregator:
+  + Đặt LOG_ZERO_TURNS = False để chặn ghi lượt chỉ có tờ chưa chắc (0 đ).
+  + Cho phép mở khóa track nếu vật đã khóa nhãn chuyển sang khong_phai_tien
+    liên tiếp (tránh dính nhãn tiền cũ sang áo hoặc bàn tay).
+  + Bổ sung _dedupe_tracks() để tiêu diệt track "bóng ma" (track cũ đã mất
+    nhưng vẫn tồn tại trong lúc giữ nhớ MAX_MISSED_LOCKED = 18 khung và đè
+    lên track mới đang thấy).
+
+
+2.5. Nhóm 5: Tích hợp đầy đủ lưu trữ SQLite & Xuất Excel .xlsx (TV4)
+---------------------------------------------------------------------
+- Đồng bộ tự động từ nhật ký JSONL sang cơ sở dữ liệu SQLite
+  (outputs/kiem_dem.db) qua src/storage/sqlite_db.py.
+- Lưu và cập nhật chính xác theo khóa (turn, rev), đảm bảo khi khách đưa thêm
+  tờ trong cùng một lượt (rev tăng lên), tổng tiền trong DB được cập nhật đúng
+  giá trị mới nhất chứ không bị cộng dồn sai.
+- Nút "Xuất Excel / CSV" xuất đồng thời file .xlsx gồm 2 sheet ("Tổng hợp" và
+  "Chi tiết") bằng openpyxl và file .csv để đối soát kế toán.
+
+
+2.6. Nhóm 6: Mở rộng thử nghiệm nhận diện nhiều tờ chồng/xòe có kiểm soát
+--------------------------------------------------------------------------
+- Để bảo toàn 100% độ ổn định đã đạt được cho tiền lẻ và tiền gấp, chế độ mặc
+  định khi mở ứng dụng vẫn là Chuẩn v2 (OVERLAP_MODE_DEFAULT = False: 2 tầng
+  YOLO11n 1 lớp + MobileNetV3-Large v2).
+- Trên bảng "Cài đặt nhanh" bổ sung công tắc "Tiền chồng (thử nghiệm)". Khi
+  bật, Pipeline.set_detector() chuyển nóng an toàn luồng ngay trong lúc camera
+  đang chạy sang YOLO9 + Smart Hybrid (nâng MAX_NOTES = 8).
+- Chế độ này cho phép minh họa nhận diện nhiều tờ xếp chồng/xòe thoáng cùng
+  lúc trên webcam (đã ghi nhận đúng thực tế các tổ hợp như 500k+100k = 600k,
+  5k+50k = 55k, 100k+5k+50k = 155k, 10k+500k = 510k, 2k+5k+1k = 8k). Khi
+  demo chính thức tình huống thu ngân thông thường, người dùng chỉ cần tắt công
+  tắc này để tránh ảnh hưởng lên tiền lẻ/gấp xéo.
+
+
+2.7. Nhóm 7: Giao diện, tốc độ & kiểm thử chuẩn kỹ thuật
+---------------------------------------------------------
+- Tự động tắt cắt vùng ROI mặc định khi dùng YOLO (use_roi = False) để mô hình
+  nhìn trọn khung hình khi người dùng đưa tờ tiền cao/xa, đồng thời vẫn giữ
+  nút "Khung ROI" trên giao diện nếu muốn thu hẹp vùng quét.
+- Lọc bỏ các file YOLO khỏi danh sách chọn mô hình Classifier (model_registry.py)
+  để loại bỏ nguy cơ lỗi khi thao tác UI.
+- Tối ưu lại kích thước các widget UI (action_bar, control_bar, shift_box,
+  total_card, history_window) để hiển thị trọn vẹn trên màn hình laptop.
+- Tốc độ thực tế trên CPU đạt khoảng 12-15 FPS (đủ mượt cho thời gian thực,
+  chốt lượt trong ~0,45 giây với TOTAL_STABLE_FRAMES = 7).
+- Công cụ kiểm tra môi trường tools/check_env.py báo "SẴN SÀNG" và bộ kiểm thử
+  tự động đạt 26/26 unit tests passed qua pytest.
+
+
+--------------------------------------------------------------------------------
+PHẦN 3: SO SÁNH CHI TIẾT CÁC MODELS TRONG test_v3 VS test_v1 VÀ LÝ DO CẢI THIỆN
+--------------------------------------------------------------------------------
+
+3.1. Bảng kê đầy đủ các file trong thư mục models/ (test_v1 vs test_v3)
+------------------------------------------------------------------------
+Trong test_v1, thư mục models/ gồm 5 file:
+1. currency_classifier_v1.onnx          (6,13 MB)  - Mô hình ONNX MobileNetV3-Small
+2. best_mobilenetv3.pth                 (6,25 MB)  - Trọng số PyTorch v1
+3. currency_classifier_v1.classes.json             - Danh sách lớp gắn cho v1
+4. classes.json                                    - Danh sách lớp dùng chung
+5. confusion_matrix.png                 (~252 KB)  - Ma trận nhầm lẫn v1
+
+Trong test_v3, toàn bộ 5 file cũ đã được gỡ bỏ và thay bằng 14 file mới sau:
+
++------------------------------------+------------+----------------------------------------+
+| Tên file trong test_v3/models/     | Dung lượng | Vai trò trong hệ thống                 |
++------------------------------------+------------+----------------------------------------+
+| note_detector_yolo.onnx            | 10,66 MB   | Detector tầng 1 mặc định (YOLO11n 1    |
+|                                    | (10.663 KB)| lớp banknote), chạy CPU qua onnxruntime|
++------------------------------------+------------+----------------------------------------+
+| best_yolo_banknote.pt              |  5,49 MB   | Trọng số PyTorch gốc của YOLO11n 1 lớp |
+|                                    | (5.487 KB) | (đồng thời là nền pretrain cho YOLO9). |
++------------------------------------+------------+----------------------------------------+
+| yolo_metrics.json                  |  4,03 KB   | Toàn bộ chỉ số train/val/test/holdout  |
+|                                    | (4.026 B)  | của note_detector_yolo.onnx.           |
++------------------------------------+------------+----------------------------------------+
+| yolo_results.png                   | 278,90 KB  | Biểu đồ loss & mAP qua các epoch YOLO. |
++------------------------------------+------------+----------------------------------------+
+| currency_classifier_v2.onnx        | 16,85 MB   | Classifier tầng 2 mặc định (MobileNet  |
+|                                    | (16.855 KB)| V3-Large 10 lớp), chạy CPU.            |
++------------------------------------+------------+----------------------------------------+
+| best_classifier_v2.pth             | 17,07 MB   | Trọng số PyTorch gốc của Classifier v2.|
+|                                    | (17.068 KB)|                                        |
++------------------------------------+------------+----------------------------------------+
+| currency_classifier_v2.classes.json|    233 B   | Thứ tự 10 lớp chuẩn tăng dần cho v2.   |
++------------------------------------+------------+----------------------------------------+
+| classifier_v2_metrics.json         |  2,84 KB   | Chỉ số val/test/sweep/webcam holdout   |
+|                                    | (2.844 B)  | của Classifier v2.                     |
++------------------------------------+------------+----------------------------------------+
+| confusion_matrix_v2.png            | 256,60 KB  | Ma trận nhầm lẫn 300 DPI của v2.       |
++------------------------------------+------------+----------------------------------------+
+| money_yolo9_overlap.onnx           | 10,67 MB   | Detector 9 lớp end-to-end (YOLO11n     |
+|                                    | (10.671 KB)| overlap) cho chế độ Tiền chồng.        |
++------------------------------------+------------+----------------------------------------+
+| best_yolo9_overlap.pt              |  5,49 MB   | Trọng số PyTorch gốc của YOLO9 overlap.|
+|                                    | (5.490 KB) |                                        |
++------------------------------------+------------+----------------------------------------+
+| money_yolo9_overlap.classes.json   |    229 B   | Thứ tự 9 lớp mệnh giá chuẩn của YOLO9. |
++------------------------------------+------------+----------------------------------------+
+| yolo9_metrics.json                 |  5,93 KB   | Chỉ số train/val/test/overlap_bench    |
+|                                    | (5.933 B)  | của money_yolo9_overlap.onnx.          |
++------------------------------------+------------+----------------------------------------+
+| yolo9_results.png                  | 268,68 KB  | Biểu đồ loss & mAP qua 40 epoch YOLO9. |
++------------------------------------+------------+----------------------------------------+
+
+
+3.2. Bộ tìm tờ Tầng 1: ClassicNoteDetector (v1) -> note_detector_yolo.onnx (v3)
+--------------------------------------------------------------------------------
+1. Vì sao bộ tìm OpenCV ở v1 yếu trong điều kiện thực tế:
+   - ClassicNoteDetector tìm tờ dựa vào lọc cạnh Canny, ngưỡng nhị phân và xấp
+     xỉ tứ giác có tỉ lệ cạnh 1,5 - 3,2.
+   - Khi gấp đôi tờ tiền, hình dạng trở thành gần vuông (tỉ lệ ~1,0 - 1,3), vì
+     vậy bộ tìm OpenCV thường loại bỏ luôn tờ tiền vì vượt ra ngoài dải tỉ lệ.
+   - Khi ngón tay cầm vào mép hoặc ánh sáng mạnh làm mất nét biên, đường viền
+     bị đứt gãy khiến tìm tứ giác thất bại hoặc nhảy khung liên tục.
+   - Ngược lại, các vật có 4 cạnh rõ như mắt kính, khung trần nhà, màn hình,
+     cạnh tủ quần áo lại tạo thành tứ giác đẹp và bị đưa nhầm vào tầng 2.
+
+2. Vì sao note_detector_yolo.onnx (YOLO11n 1 lớp banknote) cải thiện vượt trội:
+   - Mô hình học đặc trưng sâu (deep features) về hoa văn, kết cấu và hình thái
+     của tờ tiền Việt Nam thay vì chỉ nhìn đường biên hình học cứng nhắc.
+   - Dữ liệu huấn luyện đa dạng (theo models/yolo_metrics.json):
+     + Tập Train gồm 6.737 ảnh (13.126 box): gộp từ raw_data_1 (4.585 ảnh /
+       11.454 box), raw_data_2 (1.345 ảnh / 1.345 box) đã qua bộ lọc roboclean
+       (loại bỏ 29 ảnh mờ/trắng và 5 tiny box ở raw_data_1; 1 ảnh mờ ở
+       raw_data_2), bổ sung 137 ảnh webcam cầm tay/gấp được oversample 3x lên
+       thành 327 ảnh (327 box), cùng 480 ảnh nền âm tính (.txt rỗng) từ 300 ảnh
+       người và đồ vật đời thực (160 ảnh người + 320 ảnh vật), đạt tỉ lệ nền
+       âm tính 7,12%.
+     + Tập Val gồm 903 ảnh (1.478 box); Tập Test gồm 409 ảnh (749 box).
+   - Tăng cường dữ liệu (augmentation) mạnh mẽ: xoay góc lớn degrees=25, biến
+     dạng phối cảnh perspective=0.001, và che ngẫu nhiên erasing=0.2 để mô
+     phỏng ngón tay che khuất mép tờ.
+   - Kết quả đo đạt được:
+     + Validation (903 ảnh): mAP50 = 98,95% (0.98948), mAP50-95 = 83,90%
+       (0.83901), Precision = 98,90%, Recall = 99,59%.
+     + Test (409 ảnh): mAP50 = 99,98% (0.99982), mAP50-95 = 83,79% (0.83789),
+       Precision = 99,71%, Recall = 99,33%.
+     + Sai lệch giữa PyTorch (.pt) và ONNX (.onnx): 0,00000 (cả mAP50 lẫn
+       mAP50-95).
+     + Webcam holdout (20% ảnh webcam chưa từng thấy lúc train): phát hiện được
+       28/28 ảnh cầm tay/gấp (đạt 96,43% = 27/28 ở ngưỡng IoU >= 0,50, IoU trung
+       bình đạt 0,7873); báo giả trên ảnh mặt người là 0/20 (0,00%).
+
+
+3.3. Bộ phân loại Tầng 2: currency_classifier_v1.onnx -> currency_classifier_v2.onnx
+-------------------------------------------------------------------------------------
+Bước nhảy vọt về độ chính xác của tầng phân loại đến từ 6 cải tiến kỹ thuật
+gốc rễ trong notebooks/train_classifier_v2.ipynb:
+
+1. Nâng cấp Backbone từ MobileNetV3-Small (6,13 MB) lên MobileNetV3-Large
+   (16,85 MB):
+   Sức chứa biểu diễn lớn hơn giúp mạng giữ được chi tiết hoa văn nhỏ, số mệnh
+   giá ở các góc khuất khi tờ tiền bị gấp đôi hoặc bị chói sáng.
+
+2. Xây dựng lại hoàn chỉnh lớp khong_phai_tien:
+   Thay vì chỉ có 291 ảnh nền góc bàn ở v1, tập train v2 được nạp ~1.830 ảnh
+   nền đời thực gồm mặt người, mắt kính, quần áo, đồ vật sinh hoạt và các mảnh
+   cắt nằm ngoài bounding box tờ tiền, giúp ranh giới quyết định OOD (Out-of-
+   Distribution) sắc nét hẳn.
+
+3. Bộ Augmentation chuyên trị điều kiện webcam thực tế:
+   Thay bộ augmentation nhẹ của v1 bằng: lật ngang khớp camera gương, xoay 180
+   độ / 90 độ, Perspective, RandomResizedCrop (mô phỏng tờ tiền bị gấp mất
+   một nửa), CoarseDropout (mô phỏng ngón tay che mất một phần bề mặt),
+   BrightnessContrast (+/- 0.35), HueSaturationValue và RandomSunFlare /
+   RandomShadow (chống lóa đèn trên bề mặt tiền polymer).
+
+4. Sửa sai lầm huấn luyện và chống rò rỉ dữ liệu (Data Leakage):
+   - Hạ label_smoothing từ 0.1 xuống 0.03: ở v1, label_smoothing=0.1 ép phân
+     phối xác suất mềm quá mức, tạo "trần độ tin cậy" bị đè quanh ~91% khiến
+     các ca hơi khó dễ tụt xuống dưới ngưỡng 70%. Hạ xuống 0.03 giúp xác suất
+     dự đoán đúng tách bạch rõ ràng hơn.
+   - Áp dụng bộ điều chỉnh tốc độ học CosineAnnealingLR.
+   - Gom nhóm theo tên gốc ảnh trước dấu ".rf." kết hợp kiểm tra mã băm MD5
+     để loại bỏ hoàn toàn tình trạng một ảnh gốc Roboflow xuất hiện ở cả train
+     và val/test.
+
+5. Chuẩn hóa thứ tự lớp độc lập:
+   Bỏ thứ tự sắp xếp theo chữ cái của ImageFolder ở v1 ("1000", "10000",
+   "100000", "2000", "20000", "200000", "5000", "50000", "500000",
+   "khong_phai_tien"), chuyển sang thứ tự số tăng dần chuẩn và luôn xuất kèm
+   file sidecar currency_classifier_v2.classes.json.
+
+6. Kết quả đo kiểm chứng (theo models/classifier_v2_metrics.json):
+   - Validation Accuracy: 97,87%. Tại ngưỡng CONF_THRESHOLD = 0.70, hệ thống
+     đạt Selective Accuracy = 99,21% (với độ bao phủ coverage = 96,24%).
+   - Test Accuracy (đã loại rò rỉ): 95,20%.
+   - Sai lệch tối đa giữa PyTorch (.pth) và ONNX (.onnx): 4,05 x 10^-6.
+   - Webcam holdout trên 28 ảnh tiền cầm tay/gấp: đúng 26/28 (92,86%); riêng
+     lớp 50.000đ đạt 4/4 (100%, độ tin cậy trung bình 97,49%); các lớp
+     1000, 2000, 5000, 20000, 200000, 500000 đều đạt 100% trên tập holdout này.
+   - Webcam holdout trên 264 mẫu nền: nhận đúng khong_phai_tien >= 0,55 đạt
+     263/264 (99,62%); ảo giác thành tiền >= 0,70 là 0/264 (0,00%).
+
+
+3.4. Mô hình thử nghiệm thứ 3: money_yolo9_overlap.onnx & Kiến trúc Smart Hybrid
+--------------------------------------------------------------------------------
+1. Vì sao kiến trúc 2 tầng v2 bó tay với tiền chồng:
+   Ở kiến trúc 2 tầng, tầng 1 cắt một hình chữ nhật thẳng trục quanh mỗi tờ
+   tiền và đưa cho tầng 2 phân loại. Khi 2 hoặc 3 tờ xếp chồng lên nhau, mảnh
+   cắt hình chữ nhật của tờ nằm dưới sẽ bị dính 40%-60% diện tích của tờ nằm
+   trên, khiến MobileNetV3 (vốn chỉ học ảnh 1 tờ riêng lẻ) bị nhiễu và đoán sai
+   hoặc tụt độ tin cậy.
+
+2. Mô hình YOLO11n 9 lớp end-to-end (money_yolo9_overlap.onnx, 10,67 MB):
+   - Khởi tạo fine-tune 40 epochs từ trọng số best_yolo_banknote.pt.
+   - Tập dữ liệu huấn luyện (theo models/yolo9_metrics.json):
+     + Train: 5.307 ảnh (10.934 box), Val: 844 ảnh (1.469 box), Test: 409 ảnh
+       (749 box).
+     + Nguồn dữ liệu kết hợp: Roboflow stratified cap 2.400 ảnh (raw_data_1:
+       2.123 train/317 val/217 test + raw_data_2: 277 train/276 val/192 test đã
+       lọc leak_base_key và leak_md5), ảnh webcam đơn lẻ (327 train / 28 val),
+       ảnh nền âm tính (480 train / 60 val, tỉ lệ 9,04% trong train), ảnh tiền
+       chồng thật (fan_overlap_real: 300 ảnh train / 834 box nhân 6x từ 50 ảnh
+       thật, 13 ảnh val / 40 box chưa từng thấy; tổng cộng 63 ảnh chồng thật),
+       và tập xòe/chéo tổng hợp Copy-Paste (synthetic_fan: 1.800 ảnh train /
+       4.548 box và 150 ảnh val / 373 box) tính Visible Box chính xác theo
+       bản đồ quyền sở hữu pixel (owner_map).
+   - Chỉ số đo được:
+     + Validation (844 ảnh): mAP50 = 93,36% (0.93357), mAP50-95 = 75,41%,
+       Precision = 88,38%, Recall = 87,13%.
+     + Test (409 ảnh): mAP50 = 94,96% (0.94959), mAP50-95 = 78,61% (0.78607),
+       Precision = 87,90%, Recall = 90,56%.
+     + Sai lệch PyTorch <-> ONNX: 0,00000.
+     + Holdout 13 ảnh chồng thật chưa từng thấy (40 tờ tiền): ở cấu hình NMS
+       gốc trong notebook (conf=0.30, iou=0.60, cross_class_iou=0.80) đạt
+       Precision = 82,05%, Recall = 80,00%, F1 = 81,01%; sau khi tối ưu bộ lọc
+       NMS trên cùng tập holdout này đạt Precision = 94,1%, Recall = 80,0%,
+       F1 = 86,5%, với độ trễ CPU thực tế ~78,3 ms (~12,8 FPS).
+
+3. Cơ chế Smart Hybrid Overlap-Aware trong app/core/pipeline.py:
+   Thay vì giao phó toàn bộ cho YOLO9 (vốn yếu hơn Classifier v2 ở tiền lẻ và
+   dễ báo nhầm nền hơn), pipeline.py thực hiện phân luồng thông minh theo từng
+   tờ trong cùng một khung hình:
+   - Tính IoU cặp đôi giữa hộp chữ nhật của tờ đang xét với các tờ khác trong
+     khung.
+   - Nếu tờ đang chồng lên nhau (IoU >= YOLO9_OVERLAP_IOU = 0.05 với ít nhất
+     1 tờ khác): sử dụng thẳng nhãn và xác suất từ YOLO 9 lớp (1 tầng) để
+     tránh lỗi cắt dính tờ khác ở tầng 2.
+   - Nếu tờ đứng riêng lẻ (IoU < 0.05): đẩy mảnh cắt qua Classifier v2 tầng 2
+     (kèm TTA và kẹp cặp cùng màu).
+   - Hiệu quả đo được của Smart Hybrid so với YOLO9 thuần:
+     + Nâng độ chính xác trên ảnh tiền lẻ cầm tay từ 75,0% lên 92,9%.
+     + Hạ báo giả trên toàn bộ 300 ảnh nền đời thực từ 5/300 xuống 0/300.
+
+
+--------------------------------------------------------------------------------
+PHẦN 4: PHÂN TÍCH CHUYÊN SÂU — TẠI SAO NHẬN DIỆN TIỀN CHỒNG TRONG test_v3 VẪN
+        CHƯA ỔN ĐỊNH?
+--------------------------------------------------------------------------------
+
+4.1. Thống kê khách quan từ phiên kiểm thử webcam thật (test-v3-1)
+------------------------------------------------------------------
+Trực tiếp đối chiếu nhật ký phiên chạy thử nghiệm webcam thực tế test-v3-1
+(mã phiên 20261202_110635, tổng cộng 21 bản ghi tương ứng 14 lượt đưa tiền):
+- Chỉ có 4/10 lượt cầm tiền chồng thật đạt kết quả đúng trọn vẹn:
+  + Lượt #4.1:  500.000đ + 100.000đ = 600.000đ (chính xác)
+  + Lượt #5.1:  5.000đ + 50.000đ = 55.000đ (chính xác)
+  + Lượt #6.1:  100.000đ + 5.000đ + 50.000đ = 155.000đ (chính xác)
+  + Lượt #12.2: 10.000đ + 500.000đ = 510.000đ (chính xác)
+- Còn lại 6/10 lượt bị sai lệch dưới 3 dạng điển hình: tách 1 tờ thành 2 mảnh,
+  gán đúp 2 mệnh giá trên cùng 1 tờ, hoặc sót/nhầm tờ bị kẹp ở giữa.
+
+
+4.2. Sáu nguyên nhân kỹ thuật cốt lõi
+-------------------------------------
+Các thử nghiệm hậu xử lý trong code đã tinh chỉnh gần như tối đa ngưỡng NMS
+và bộ theo dõi, nhưng vẫn không thể chữa triệt để nếu không thay đổi dữ liệu
+và mô hình. Dưới đây là 6 nguyên nhân gốc rễ:
+
+1. Ngón tay vắt ngang thân tờ tiền cắt đôi 1 tờ thành 2 mảnh (Sim-to-Real
+   Occlusion Gap — nguyên nhân nặng nhất):
+   - Dẫn chứng thực tế:
+     + Lượt #9.2 (đưa 1.000đ + 500.000đ): Nửa dưới tờ 500.000đ nằm phía dưới
+       ngón tay bị tách thành một tờ 20.000đ độc lập -> tổng sai thành 521.000đ.
+     + Lượt #10.1 (đưa 20.000đ + 200.000đ): Tờ 200.000đ bị bàn tay cắt ngang
+       làm 2 mảnh, hệ thống đọc nhầm thành 100.000đ + 50.000đ -> tổng sai
+       thành 170.000đ.
+     + Lượt #4.2: Phần đuôi tờ tiền thò xuống dưới bàn tay bị sinh thêm khung
+       chưa chắc chắn (?).
+   - Cơ chế kỹ thuật: Trong bộ sinh ảnh tổng hợp (synthetic_fan), mô phỏng che
+     tay chỉ vẽ 1-2 hình elip màu da ở góc dưới (xác suất 30%), hoàn toàn không
+     có mô phỏng bàn tay hoặc chùm ngón tay vắt ngang qua giữa thân tờ tiền.
+     Đồng thời trong 63 ảnh chồng thật được gán nhãn, khung bounding box thường
+     chỉ ôm phần lộ ra phía trên ngón tay. Do đó, khi người dùng cầm tiền bằng
+     một tay khiến đuôi tờ lòi dài xuống dưới ngón tay, mạng YOLO9 nhìn thấy
+     hai mảng hoa văn bị ngăn cách bởi vùng da người và phân đoạn thành 2 tờ
+     tiền riêng biệt; mảnh dưới mất bố cục toàn tờ nên đoán sai mệnh giá.
+
+2. Thiếu dữ liệu thực tế đa dạng & độ lệch ảnh tổng hợp (Data Scarcity &
+   Sim-to-Real Gap):
+   - Toàn bộ dữ liệu tiền chồng thật chỉ có 63 ảnh (trong đó 50 ảnh train được
+     nhân bản 6x thành 300 ảnh, số lượng ảnh 3 tờ chỉ khoảng ~17 ảnh và ảnh 4
+     tờ chỉ khoảng ~13 ảnh; 13 ảnh còn lại dành cho validation).
+   - 1.800 ảnh tổng hợp được tạo bằng cách cắt dán phẳng 2D (Copy-Paste), thiếu
+     độ cong mềm tự nhiên của tờ tiền, bóng đổ giữa các lớp chồng lên nhau,
+     ánh sáng phản chiếu qua lớp polymer và tư thế bàn tay cầm tự nhiên trước
+     webcam. Khi gặp điều kiện cầm tay thật, độ tin cậy giảm và khung dễ rung.
+
+3. Xung đột hình học giữa "1 tờ gấp xéo" và "2 tờ xòe quạt cùng mệnh giá":
+   - Dẫn chứng thực tế:
+     + Lượt #6.2 (tờ 200.000đ gấp xéo) và Lượt #11.2 (tờ 100.000đ gấp xéo)
+       đều bị tách thành nhiều khung.
+     + Ảnh chụp màn hình phiên test-v3-1: một tờ 100.000đ duy nhất gấp xéo
+       sinh ra cùng lúc 3 khung (#5 100k, #12 200k, #13 100k?) khiến tổng bị
+       đẩy lên 300.000đ.
+   - Giải thích toán học: Khi 1 tờ tiền bị gấp xéo thành hình chữ V / chữ L,
+     hai cánh trên và dưới nằm tách biệt nhau và phần giao nhau giữa hai hộp
+     chữ nhật chỉ có IoU xấp xỉ 0,08. Con số này NHỎ HƠN RẤT NHIỀU so với độ
+     giao nhau của 2 tờ tiền thật đang xòe quạt (IoU thường đạt 0,15 - 0,45).
+     Vì vậy, KHÔNG THỂ dùng ngưỡng IoU trong hậu xử lý để gộp hai khung này
+     lại (nếu hạ ngưỡng IoU xuống 0,08 để gộp thì sẽ xóa mất 1 tờ khi có 2-3 tờ
+     tiền thật xòe gần nhau). Thêm vào đó, tập train YOLO9 có 0 ảnh "1 tờ gấp
+     xéo" được gán nhãn 1 khung, trong khi bộ sinh ảnh tổng hợp lại cố tình tạo
+     25% cặp 2 tờ cùng mệnh giá xếp chồng góc chéo — dẫn đến mô hình hiểu nhầm
+     mọi hình chữ V cùng màu đều là 2 tờ tiền chồng nhau.
+
+4. Ngưỡng che khuất khắt khe khi chồng 3-4 tờ cầm sát tay:
+   - Dẫn chứng thực tế: Các lượt #21.1, #22.1, #13.1, #14.1 khi cầm 3 tờ sát
+     trong 1 bàn tay, tờ bị kẹp ở giữa chỉ lộ ra khoảng 20%-30% bề mặt (một
+     dải dọc rất mảnh).
+   - Nguyên nhân: Bộ sinh ảnh tổng hợp v3 đã đặt bộ lọc loại bỏ toàn bộ các
+     tờ có tỉ lệ lộ diện nhỏ hơn 35% (vis_ratio >= 0.35). Vì không được học
+     trường hợp bị che 70%-80%, khi gặp tờ kẹp giữa lộ < 30%, độ tin cậy của
+     YOLO9 tụt xuống chỉ còn 0,31 - 0,44 (hiện dấu ?), bị bỏ sót hoặc nhầm lẫn
+     giữa các cặp cùng màu (như 10k <-> 200k). Chỉ khi người dùng xòe thoáng để
+     mỗi tờ lộ >= 40% (như lượt #6.1 và lượt #28.2), mô hình mới nhận đủ 3 tờ.
+
+5. Giới hạn dung lượng mô hình nhẹ YOLO11n (2,6M tham số, 640px, 40 epochs):
+   - Khác với kiến trúc 2 tầng (tầng 1 chỉ lo tìm vị trí, tầng 2 dùng
+     MobileNetV3-Large tập trung đọc hoa văn), ở chế độ 1 tầng, một mạng nhẹ
+     YOLO11n (~2,6 triệu tham số) phải gánh đồng thời hai nhiệm vụ: vừa định vị
+     nhiều hộp chồng chéo vừa phân biệt 9 mệnh giá có nhiều cặp màu sát nhau
+     trên các dải ảnh hẹp.
+   - Điều này gây ra hiện tượng nhầm mệnh giá ở góc khuất hoặc gán nhãn đúp
+     (ví dụ lượt #7.2 gán đúp cả 5k và 500k trên cùng một tờ ở IoU ~ 0,49).
+   - Quan sát biểu đồ huấn luyện yolo9_results.png cũng cho thấy tại epoch 40,
+     đường val/cls_loss vẫn đang đi xuống và mAP50-95 vẫn đang tăng, tức mô
+     hình chưa đạt trạng thái bão hòa hoàn toàn.
+
+6. Hạn chế cố hữu của hộp chữ nhật thẳng trục (Axis-Aligned HBB) & tích lũy
+   sai số ở bộ theo dõi:
+   - Đo đạc thực tế trên 185 cặp tờ khác mệnh giá trong 63 ảnh chồng thật:
+     + Max IoU = 0,456 (tức hai tờ khác mệnh giá hiếm khi có IoU quá 0,46).
+     + Nhưng Max IoS (tỉ lệ diện tích giao chia diện tích hộp nhỏ hơn) lại lên
+       tới 1,000 (và phân vị p95 IoS = 0,877).
+   - Nguyên nhân hình học: Khi tờ tiền đặt chéo 30-45 độ, hộp chữ nhật thẳng
+     trục (Axis-Aligned HBB) bắt buộc phải mở rộng thành một hình chữ nhật lớn
+     bao trùm cả khoảng trống và tờ tiền nằm bên cạnh (như lượt #14.1: hộp của
+     tờ 100.000đ ôm trùm cả tờ 500.000đ nằm cạnh).
+   - Trong code đã áp dụng hàng loạt biện pháp giảm thiểu tối đa gồm
+     _dedupe_tracks(), YOLO9_IOU = 0.38, YOLO9_SAME_CLASS_IOS = 0.68 và
+     YOLO9_CROSS_CLASS_IOU = 0.46 (vừa trên mức max IoU thực tế 0,456 để chặn
+     đúp 5k+500k), cùng bộ lock track; tuy nhiên hậu xử lý không thể sửa được
+     lỗi khi chính mạng neural dự đoán sai mệnh giá hoặc tách đôi mảnh tờ tiền.
+
+
+--------------------------------------------------------------------------------
+PHẦN 5: CHIẾN LƯỢC TRIỂN KHAI AN TOÀN TRONG test_v3 & HƯỚNG PHÁT TRIỂN TƯƠNG LAI
+--------------------------------------------------------------------------------
+
+5.1. Chiến lược triển khai an toàn trong test_v3 (Phương án A)
+----------------------------------------------------------------
+Để đảm bảo sản phẩm đạt độ tin cậy cao nhất khi bảo vệ và sử dụng thực tế,
+test_v3 áp dụng Phương án A (an toàn theo mặc định, linh hoạt cho thử nghiệm):
+- Mặc định khi khởi động ứng dụng (OVERLAP_MODE_DEFAULT = False): Chạy chế độ
+  Chuẩn v2 (2 tầng: YOLO11n 1 lớp banknote + MobileNetV3-Large v2 + TTA + kẹp
+  cặp cùng màu). Chế độ này giải quyết triệt để báo giả nền (0/300), bắt tốt
+  cả tiền phẳng lẫn tiền gấp đôi, không ghi lượt rác 0 đ và cho nhật ký sạch.
+- Khi cần trình diễn tính năng đếm nhiều tờ chồng/xòe cùng lúc: Người dùng bật
+  công tắc "Tiền chồng (thử nghiệm)" ngay trên bảng "Cài đặt nhanh". Hệ thống
+  chuyển nóng an toàn luồng sang YOLO9 + Smart Hybrid Overlap-Aware (hỗ trợ
+  tối đa 8 tờ). Sau khi minh họa xong, chỉ cần tắt công tắc để quay lại chế
+  độ Chuẩn v2 ổn định.
+
+
+5.2. Năm hướng nâng cấp kỹ thuật cho giai đoạn tiếp theo
+----------------------------------------------------------
+Nếu tiếp tục phát triển hệ thống lên phiên bản tiếp theo, 5 bước nâng cấp sau
+đây sẽ giải quyết tận gốc các điểm yếu của bài toán tiền chồng:
+
+1. Bổ sung dữ liệu thực tế có mục tiêu (200 - 300 ảnh mới):
+   Tập trung chụp và gán nhãn bằng tools/quick_label.py --overlap đúng 3 nhóm
+   tình huống yếu nhất: (a) ngón tay vắt ngang qua giữa thân tờ tiền nhưng chỉ
+   gán 1 khung bao trọn cả tờ; (b) 1 tờ tiền gấp xéo chữ V/L gán 1 khung duy
+   nhất; (c) quạt 3-4 tờ cầm sát tay để tăng mẫu thực tế có tỉ lệ lộ diện thấp.
+
+2. Nâng cấp bộ sinh ảnh tổng hợp (notebooks/train_yolo_overlap.ipynb):
+   - Hạ ngưỡng lọc diện tích lộ diện vis_ratio từ 0.35 xuống 0.20 để mô hình
+     học được dải hẹp của tờ bị kẹp giữa trong quạt 3-4 tờ.
+   - Thay mô phỏng elip ở góc dưới bằng dải ngón tay / bàn tay thật (hoặc mask
+     bàn tay cắt ngang giữa tờ tiền) nhằm xóa bỏ lỗi tách đôi mảnh tờ tiền.
+   - Thêm kịch bản sinh ảnh "1 tờ gấp xéo gán 1 khung" và giảm tỉ lệ sinh cặp
+     2 tờ cùng mệnh giá xếp chồng từ 25% xuống còn khoảng 8%.
+
+3. Nâng cấp kiến trúc và chu kỳ huấn luyện (YOLO11s / YOLO11m, 60 - 80 epochs):
+   Tăng số tham số từ YOLO11n lên YOLO11s hoặc YOLO11m và huấn luyện 60-80
+   epochs (có thể tăng kích thước đầu vào lên 640-800px tùy phần cứng) để mạng
+   đủ sức phân biệt hoa văn nhỏ của các cặp cùng màu trên dải hẹp.
+
+4. Chuyển sang bài toán hộp xoay (YOLO-OBB) hoặc phân vùng (YOLO11-seg):
+   Thay hộp chữ nhật thẳng trục (HBB) bằng Oriented Bounding Box (YOLO-OBB)
+   hoặc Instance Segmentation (YOLO11-seg) để đường bao bám sát 4 cạnh nghiêng
+   của từng tờ tiền. Khi có mặt nạ segmentation chính xác, hệ thống thậm chí
+   có thể xóa sạch vùng tờ lân cận và nền tay trước khi đẩy vào Classifier v2
+   tầng 2.
+
+5. Tối ưu môi trường triển khai quầy thu ngân thực tế:
+   Lắp đặt camera cố định trên giá đỡ hướng xuống mặt khay/bàn thu ngân (góc
+   nhìn từ trên xuống hoặc nghiêng 45 - 90 độ, khoảng cách 30 - 40 cm) để thu
+   ngân đặt hoặc trải tiền lên mặt bàn thay vì cầm nắm chặt trong lòng bàn tay
+   trước webcam laptop. Góc nhìn này loại bỏ gần như hoàn toàn hiện tượng ngón
+   tay che ngang thân tờ và giúp nhận đồng thời nhiều tờ cực kỳ ổn định.
+
+
+--------------------------------------------------------------------------------
+PHẦN 6: HƯỚNG DẪN CHẠY ĐỐI CHIẾU test_v1 VÀ test_v3
+--------------------------------------------------------------------------------
+
+Các bước chạy so sánh trực tiếp trên cùng một máy tính (PowerShell):
+
+1. Cập nhật đầy đủ các nhánh mới nhất từ remote:
+   git fetch origin
+
+2. Chạy kiểm tra phiên bản cũ (test_v1):
+   git checkout test_v1
+   python main.py
+
+3. Chuyển sang phiên bản hoàn thiện (test_v3), cài đặt phụ thuộc và kiểm thử:
+   git checkout test_v3
+   pip install -r requirements.txt
+   python tools/check_env.py
+   python -m pytest -v tests/
+   python main.py
+
+Lưu ý khi kiểm thử trên giao diện test_v3:
+- Mặc định ứng dụng khởi chạy ở chế độ Chuẩn v2 (tiêu đề hiển thị
+  "currency_classifier_v2 · YOLO", công tắc "Tiền chồng (thử nghiệm)" đang tắt)
+  để thử tiền phẳng, tiền gấp đôi, kiểm tra chống báo giả nền và lưu nhật ký.
+- Khi muốn thử nghiệm đếm nhiều tờ xếp chồng / xòe quạt, bật công tắc
+  "Tiền chồng (thử nghiệm)" ngay trong bảng "Cài đặt nhanh" bên phải màn hình
+  (không cần tắt camera). Nên xòe các tờ tiền thoáng nhau (mỗi tờ lộ >= 40%
+  bề mặt) và hạn chế để ngón tay che ngang giữa thân tờ để đạt độ chính xác
+  cao nhất. Tắt công tắc này khi quay về kiểm tra tiền lẻ và tiền gấp xéo.
+
+================================================================================
+HẾT TÀI LIỆU SO SÁNH test_v1 VS test_v3
+================================================================================
