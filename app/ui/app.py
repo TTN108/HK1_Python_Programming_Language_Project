@@ -101,7 +101,10 @@ class App(ctk.CTk):
                                       model_current=self.engine.classifier.name if self.engine.classifier else None,
                                       on_model=self._switch_model,
                                       hide=config.HIDE_NOT_MONEY, on_hide=self.engine.set_hide_not_money,
-                                      use_roi=self.engine.use_roi, on_roi=self.engine.set_use_roi)
+                                      use_roi=self.engine.use_roi, on_roi=self.engine.set_use_roi,
+                                      overlap_mode=self.engine.overlap_mode,
+                                      overlap_available=self.engine.overlap_available,
+                                      on_overlap=self._set_overlap)
         self.settings.grid(row=3, column=0, sticky="ew", padx=14, pady=(6, 6))
         self.actions = ActionBar(right, on_history=self._open_history, on_reset=self._reset, on_export=self._export)
         self.actions.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 10))
@@ -124,15 +127,21 @@ class App(ctk.CTk):
         """Cập nhật huy hiệu ở tiêu đề và dòng chú thích trong cài đặt theo mô hình đang dùng."""
         if info is None:
             return
-        det_label = "YOLO" if self.engine.detector_kind == "yolo" else "OpenCV"
-        self.header.set_model_status(True, f"{info.name} · {det_label}")
+        if self.engine.detector_kind == "yolo9":
+            det_label = "YOLO 9 lớp · Chồng/Xòe"
+            self.header.set_model_status(True, f"{info.name} · {det_label}")
+            note_det = "YOLO 9 lớp (Smart Hybrid: chồng 1 tầng, lẻ 2 tầng)"
+        else:
+            det_label = "YOLO" if self.engine.detector_kind == "yolo" else "OpenCV"
+            self.header.set_model_status(True, f"{info.name} · {det_label}")
+            note_det = det_label
         self.settings.set_model(info.name)
         if info.trusted:
             self.settings.set_model_note(
                 texts.MODEL_INFO.format(
                     n=len(info.classes), src=model_registry.SOURCE_TEXT[info.classes_source], mb=info.size_mb
                 )
-                + f" · tìm tờ: {det_label}"
+                + f" · tìm tờ: {note_det}"
             )
         else:
             self.settings.set_model_note(texts.MODEL_UNTRUSTED.format(name=info.name), warn=True)
@@ -149,6 +158,20 @@ class App(ctk.CTk):
             return
         self._show_model(info)
         self.status.flash(texts.MODEL_SWITCHED.format(name=name), theme.GOOD)
+
+    def _set_overlap(self, enabled: bool) -> None:
+        try:
+            active = self.engine.set_overlap_mode(enabled)
+        except Exception as exc:  # noqa: BLE001 - báo lỗi nạp mô hình tiền chồng và trả nút về trạng thái cũ
+            self.settings.set_overlap(self.engine.overlap_mode)
+            self.status.flash(texts.OVERLAP_SWITCH_FAILED.format(err=f"{type(exc).__name__}: {exc}"), theme.DANGER, 8.0)
+            return
+        self.settings.set_overlap(active)
+        self._show_model(self.engine.current_model)
+        if active:
+            self.status.flash(texts.OVERLAP_ON_FLASH, theme.WARN, 6.0)
+        else:
+            self.status.flash(texts.OVERLAP_OFF_FLASH, theme.GOOD, 5.0)
 
     # ------------------------------------------------------------------ vòng lặp cập nhật giao diện
     def _tick(self) -> None:

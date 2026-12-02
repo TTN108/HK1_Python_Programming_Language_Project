@@ -79,6 +79,7 @@ class _Track:
     locked: str | None = None       # nhãn đã khoá, giữ suốt lượt
     conflict: int = 0               # số phiếu liên tiếp trái với nhãn đã khoá
     angle: float | None = None      # hướng cạnh dài ở khung trước (độ, mod 180)
+    source: str = "classic"         # nguồn detector ("classic" | "yolo" | "yolo9")
 
 
 @dataclass
@@ -125,6 +126,21 @@ def _poly_iou(a: np.ndarray, b: np.ndarray) -> float:
     return float(inter / union) if union > 0 else 0.0
 
 
+def _box_iou_ios(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> tuple[float, float]:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0, 0.0
+    aa = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    ab = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    union = aa + ab - inter
+    min_area = min(aa, ab)
+    return (float(inter / union) if union > 0.0 else 0.0), (float(inter / min_area) if min_area > 0.0 else 0.0)
+
+
 class Aggregator:
     def __init__(self):
         self._tracks: list[_Track] = []
@@ -160,6 +176,8 @@ class Aggregator:
                 self._next_id += 1
                 self._apply(t, d)
                 self._tracks.append(t)
+
+        self._dedupe_tracks()
 
         visible = any(t.missed == 0 for t in self._tracks)
         self._empty_frames = 0 if visible else self._empty_frames + 1
@@ -224,6 +242,7 @@ class Aggregator:
             fast = min(da, 180.0 - da) > config.ROT_SKIP_DEG
         t.angle = ang
         t.box, t.corners, t.reasons = d.box, d.corners, d.reasons
+        t.source = d.note.source
         res = d.result
         if res is not None:
             t.guess, t.guess_conf = res.label, res.confidence
@@ -258,17 +277,27 @@ class Aggregator:
                         else config.TRACK_MAX_CENTER_DIST)
             for di, d in enumerate(dets):
                 iou = _poly_iou(t.corners, d.corners)
+                # Tránh tờ mới khác mệnh giá (YOLO9 chắc chắn) bị ghép nhầm vào track đã khóa cũ vừa dời đi
+                if (
+                    t.locked is not None
+                    and d.note.cls_name is not None
+                    and d.note.cls_name != t.locked
+                    and d.note.score >= 0.55
+                    and iou < 0.45
+                ):
+                    continue
+                cls_bonus = 0.15 if (d.note.cls_name is not None and (t.locked or t.guess) == d.note.cls_name) else 0.0
                 if iou >= config.TRACK_MIN_IOU:
-                    pairs.append((1.0 + iou, ti, di))
+                    pairs.append((1.0 + iou + cls_bonus, ti, di))
                     continue
                 d_area = cv2.contourArea(d.corners.astype(np.float32))
-                area_lo, area_hi = (0.65, 1.55) if t.locked else (0.5, 2.0)
+                area_lo, area_hi = (0.50, 2.0) if (t.locked and t.missed == 0) else ((0.65, 1.55) if t.locked else (0.5, 2.0))
                 if not (area_lo <= d_area / max(t_area, 1.0) <= area_hi):       # cùng cỡ mới ghép
                     continue
                 dc = np.array([(d.box[0] + d.box[2]) / 2, (d.box[1] + d.box[3]) / 2])
                 dist = float(np.linalg.norm(tc - dc)) / long_side
                 if dist <= max_dist:
-                    pairs.append((1.0 - dist / max_dist, ti, di))
+                    pairs.append((1.0 - dist / max_dist + cls_bonus, ti, di))
         pairs.sort(key=lambda p: -p[0])
         used_t, used_d, out = set(), set(), []
         for _, ti, di in pairs:
@@ -278,6 +307,39 @@ class Aggregator:
             used_d.add(di)
             out.append((ti, di))
         return out
+
+    def _dedupe_tracks(self) -> None:
+        """Loại bỏ track bóng ma (đã mất nhưng đè lên track đang thấy) và track đúp trùng cùng 1 tờ tiền."""
+        if len(self._tracks) < 2:
+            return
+        ordered = sorted(
+            self._tracks,
+            key=lambda t: (t.missed > 0, t.locked is None, -t.age, t.id),
+        )
+        kept: list[_Track] = []
+        for t in ordered:
+            t_lbl = t.locked or t.guess
+            if t_lbl == config.NOT_MONEY_CLASS:
+                t_lbl = None
+            dup = False
+            for k in kept:
+                iou, ios = _box_iou_ios(t.box, k.box)
+                if k.missed == 0 and t.missed > 0 and (iou >= 0.35 or ios >= 0.72):
+                    dup = True
+                    break
+                if k.source == "yolo9" and t.source == "yolo9":
+                    k_lbl = k.locked or k.guess
+                    if k_lbl == config.NOT_MONEY_CLASS:
+                        k_lbl = None
+                    same_lbl = bool(t_lbl and k_lbl and t_lbl == k_lbl)
+                    if iou >= config.YOLO9_CROSS_CLASS_IOU or (
+                        same_lbl and (iou >= config.YOLO9_IOU or ios >= config.YOLO9_SAME_CLASS_IOS)
+                    ):
+                        dup = True
+                        break
+            if not dup:
+                kept.append(t)
+        self._tracks = kept
 
     @staticmethod
     def _decide(t: _Track) -> tuple[str | None, float]:

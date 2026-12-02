@@ -60,6 +60,14 @@ YOLO_DETECTOR_PATH = MODELS_DIR / "note_detector_yolo.onnx"
 YOLO_INPUT_SIZE = 640
 YOLO_CONF = 0.22             # hạ nhẹ để bắt nhạy tờ cầm xa/gấp nhỏ (tầng 2 Classifier v2 đã lọc nền 99.6%)
 YOLO_IOU = 0.45
+YOLO9_OVERLAP_PATH = MODELS_DIR / "money_yolo9_overlap.onnx"
+OVERLAP_MODE_DEFAULT = False  # mặc định chạy v2 ổn định (2 tầng YOLO + Classifier); bật thử nghiệm tiền chồng trên UI khi cần
+YOLO9_CONF = 0.30
+YOLO9_OK_CONF = 0.40          # cân bằng nhạy tờ kẹp giữa quạt 3 tờ + lọc ổn định qua Aggregator (MIN_VOTES=3)
+YOLO9_IOU = 0.38              # siết NMS cùng mệnh giá để chống đúp 2 khung khi gấp xéo / lồng khung
+YOLO9_SAME_CLASS_IOS = 0.68   # loại hộp nhỏ cùng mệnh giá nằm lọt trong hộp lớn (IoS = inter / min_area)
+YOLO9_CROSS_CLASS_IOU = 0.46  # loại trùng khác mệnh giá trên cùng 1 tờ (vừa trên max IoU thực tế 0.456, chặn đúp 5k+500k)
+YOLO9_OVERLAP_IOU = 0.05      # IoU >= 0.05 với tờ khác -> dùng YOLO9 1 tầng trực tiếp; tờ đứng riêng -> dùng Classifier v2 (0% FP nền, 92.9% tiền lẻ)
 
 USE_ROI = True               # chỉ tìm tờ trong vùng trung tâm (tránh bắt nhầm người/giá áo/rìa bàn); bật/tắt trên UI
 ROI_BOX = (0.10, 0.22, 0.90, 0.90)   # (x1, y1, x2, y2) tỉ lệ khung hình (tránh chồng lên trán/kính)
@@ -86,7 +94,7 @@ REJECT_RECHECK = 4          # vật đã ẩn chỉ được kiểm tra lại m�
 # ----------------------------------------------------------------------------
 # Số tờ mỗi lượt
 # ----------------------------------------------------------------------------
-MAX_NOTES = 4               # số tờ tối đa theo dõi cùng lúc (khách thường đưa 1-3 tờ); ít hơn = máy yếu nhẹ hơn
+MAX_NOTES = 8               # số tờ tối đa theo dõi cùng lúc (hỗ trợ cầm xòe nhiều tờ); ít hơn = máy yếu nhẹ hơn
 
 # ----------------------------------------------------------------------------
 # Nắn phẳng & chất lượng khung

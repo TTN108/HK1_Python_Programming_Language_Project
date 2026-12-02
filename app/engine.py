@@ -31,6 +31,7 @@ from app.core import model_registry
 from app.core.aggregator import Aggregator, FrameState, Turn
 from app.core.camera import Camera
 from app.core.classifier import CurrencyClassifier
+from app.core.note_detector import yolo9_available
 from app.core.pipeline import Pipeline
 from app.services.storage import AuditLog
 
@@ -181,6 +182,32 @@ class Engine:
     @property
     def detector_kind(self) -> str:
         return self.pipeline.detector_kind if self.pipeline is not None else config.DETECTOR_KIND
+
+    @property
+    def overlap_available(self) -> bool:
+        """Máy hiện có sẵn mô hình YOLO 9 lớp thử nghiệm tiền chồng hay không."""
+        return yolo9_available()
+
+    @property
+    def overlap_mode(self) -> bool:
+        return self.detector_kind == "yolo9"
+
+    def set_overlap_mode(self, enabled: bool) -> bool:
+        """Chuyển nóng giữa chế độ Chuẩn v2 (2 tầng ổn định) và Tiền chồng thử nghiệm (YOLO 9 lớp)."""
+        if self.pipeline is None:
+            return False
+        want = bool(enabled)
+        if want and not self.overlap_available:
+            raise FileNotFoundError(
+                f"Chưa có mô hình tiền chồng: {config.YOLO9_OVERLAP_PATH.name} (.classes.json)"
+            )
+        new_detector = Pipeline.build_detector(max_notes=self.pipeline.max_notes, overlap_mode=want)
+        with self._pipe_lock, self._lock:
+            self.pipeline.set_detector(new_detector)
+            self.aggregator.reset()
+            self._out = Output(self._out.frame, self.aggregator.state, self._out.timings,
+                               self._out.fps, self._out.frame_id)
+        return self.overlap_mode
 
     def set_use_roi(self, enabled: bool) -> None:
         if self.pipeline is None:

@@ -16,10 +16,13 @@ class SettingsPanel(ctk.CTkFrame):
                  model_names: list[str] | None = None, model_current: str | None = None,
                  on_model: Callable[[str], None] | None = None,
                  hide: bool = True, on_hide: Callable[[bool], None] | None = None,
-                 use_roi: bool = config.USE_ROI, on_roi: Callable[[bool], None] | None = None):
+                 use_roi: bool = config.USE_ROI, on_roi: Callable[[bool], None] | None = None,
+                 overlap_mode: bool = False, overlap_available: bool = False,
+                 on_overlap: Callable[[bool], None] | None = None):
         super().__init__(parent, fg_color=theme.CARD, corner_radius=theme.RADIUS_SM)
         self._on_conf, self._on_sound, self._on_tta = on_conf, on_sound, on_tta
         self._on_model, self._on_hide, self._on_roi = on_model, on_hide, on_roi
+        self._on_overlap = on_overlap
 
         ctk.CTkLabel(self, text=texts.SETTINGS_TITLE, font=theme.font(13, True), text_color=theme.TEXT,
                      anchor="w").grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(8, 2))
@@ -54,9 +57,17 @@ class SettingsPanel(ctk.CTkFrame):
         self._tta = self._switch(texts.SETTING_TTA, tta, 6, 1, self._tta_changed)
         self._hide = self._switch(texts.SETTING_HIDE, hide, 7, 0, self._hide_changed)
         self._roi = self._switch(texts.SETTING_ROI, use_roi, 7, 1, self._roi_changed)
-        self._hide.grid_configure(pady=(2, 8))
-        self._roi.grid_configure(pady=(2, 8))
+        self._overlap = self._switch(texts.SETTING_OVERLAP, overlap_mode and overlap_available, 8, 0, self._overlap_changed)
+        self._overlap.grid_configure(columnspan=2, padx=14, pady=(2, 8))
+        if not overlap_available:
+            self._overlap.configure(state="disabled")
         self.grid_columnconfigure((0, 1), weight=1)
+
+    def set_overlap(self, enabled: bool) -> None:
+        if enabled:
+            self._overlap.select()
+        else:
+            self._overlap.deselect()
 
     def set_model_note(self, text: str, warn: bool = False) -> None:
         """Dòng chú thích dưới ô chọn mô hình (số lớp, nguồn thứ tự lớp, hoặc cảnh báo)."""
@@ -96,3 +107,7 @@ class SettingsPanel(ctk.CTkFrame):
 
     def _tta_changed(self) -> None:
         self._on_tta(bool(self._tta.get()))
+
+    def _overlap_changed(self) -> None:
+        if self._on_overlap is not None:
+            self._on_overlap(bool(self._overlap.get()))

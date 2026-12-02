@@ -36,6 +36,7 @@ Thử trên ảnh của bạn (lưu ảnh có vẽ kết quả):
 """
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -108,6 +109,8 @@ class NoteDetection:
     score: float                            # 0..1, điểm tin cậy của việc đây là một tờ hình chữ nhật
     hand_contact: float                     # 0..1, tỉ lệ vùng da quanh tờ (ước lượng mức đang cầm/che)
     source: str = "classic"
+    cls_id: int | None = None
+    cls_name: str | None = None
 
 
 class NoteDetector(Protocol):
@@ -709,6 +712,7 @@ class YoloNoteDetector:
         iou_threshold: float | None = None,
         input_size: int | None = None,
         providers: list[str] | None = None,
+        cross_class_iou: float | None = None,
     ) -> None:
         import onnxruntime as ort
         from app import config
@@ -722,9 +726,23 @@ class YoloNoteDetector:
         if self.model_path.stat().st_size == 0:
             raise ValueError(f"File mô hình YOLO rỗng: {self.model_path}")
 
+        self.classes: tuple[str, ...] = ()
+        self.multiclass: bool = False
+        sidecar = self.model_path.with_suffix(".classes.json")
+        if sidecar.exists():
+            data = json.loads(sidecar.read_text(encoding="utf-8"))
+            loaded = data["classes"] if isinstance(data, dict) else data
+            if isinstance(loaded, list) and len(loaded) > 1:
+                self.classes = tuple(str(c) for c in loaded)
+                self.multiclass = True
+
+        default_conf = config.YOLO9_CONF if self.multiclass else config.YOLO_CONF
+        default_iou = config.YOLO9_IOU if self.multiclass else config.YOLO_IOU
         self.max_notes = max(1, int(max_notes))
-        self.conf_threshold = float(config.YOLO_CONF if conf_threshold is None else conf_threshold)
-        self.iou_threshold = float(config.YOLO_IOU if iou_threshold is None else iou_threshold)
+        self.conf_threshold = float(default_conf if conf_threshold is None else conf_threshold)
+        self.iou_threshold = float(default_iou if iou_threshold is None else iou_threshold)
+        self.cross_class_iou = float(config.YOLO9_CROSS_CLASS_IOU if cross_class_iou is None else cross_class_iou)
+        self.same_class_ios = float(config.YOLO9_SAME_CLASS_IOS)
         self.last_ms = 0.0
         self.last_info: dict = {}
 
@@ -763,28 +781,117 @@ class YoloNoteDetector:
         blob = np.ascontiguousarray(rgb.transpose(2, 0, 1))[None].astype(self._dtype, copy=False)
         return blob, scale, left, top
 
-    def _parse_outputs(self, raw: np.ndarray) -> list[tuple[float, float, float, float, float]]:
+    @staticmethod
+    def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0.0:
+            return 0.0
+        area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+        area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+        union = area_a + area_b - inter
+        return float(inter / union) if union > 0.0 else 0.0
+
+    @staticmethod
+    def _box_ios(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+        """Tỉ lệ giao trên diện tích hộp nhỏ hơn (Intersection over Smaller area) để bắt hộp lồng nhau."""
+        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0.0:
+            return 0.0
+        area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+        area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+        min_area = min(area_a, area_b)
+        return float(inter / min_area) if min_area > 0.0 else 0.0
+
+    def _suppress_cross_class(
+        self, preds: list[tuple[float, float, float, float, float, int | None]]
+    ) -> list[tuple[float, float, float, float, float, int | None]]:
+        preds_sorted = sorted(preds, key=lambda b: -b[4])
+        kept: list[tuple[float, float, float, float, float, int | None]] = []
+        for cand in preds_sorted:
+            cx1, cy1, cx2, cy2, _, ccid = cand
+            cbox = (cx1, cy1, cx2, cy2)
+            dup = False
+            for kx1, ky1, kx2, ky2, _, kcid in kept:
+                if ccid is None or kcid is None:
+                    continue
+                kbox = (kx1, ky1, kx2, ky2)
+                iou = self._box_iou(cbox, kbox)
+                if kcid == ccid:
+                    if iou >= self.iou_threshold or self._box_ios(cbox, kbox) >= self.same_class_ios:
+                        dup = True
+                        break
+                elif iou >= self.cross_class_iou:
+                    dup = True
+                    break
+            if not dup:
+                kept.append(cand)
+        return kept
+
+    def _parse_outputs(self, raw: np.ndarray) -> list[tuple[float, float, float, float, float, int | None]]:
         arr = np.asarray(raw, dtype=np.float32)
         if arr.ndim == 3 and arr.shape[0] == 1:
             arr = arr[0]
-        if arr.ndim != 2:
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
             return []
 
         # Trường hợp 1: model export với nms=True -> (N, 6) = [x1, y1, x2, y2, conf, cls]
-        is_nms = arr.shape[1] == 6 and (
-            arr.shape[0] != 5
-            or (bool(np.all(arr[:, 5] == np.floor(arr[:, 5]))) and bool(np.all((arr[:, 4] >= 0.0) & (arr[:, 4] <= 1.0))))
+        is_nms = (
+            arr.shape[1] == 6
+            and bool(np.all((arr[:, 4] >= 0.0) & (arr[:, 4] <= 1.0)))
+            and bool(np.all((arr[:, 5] >= 0.0) & (arr[:, 5] == np.floor(arr[:, 5]))))
         )
         if is_nms:
             keep = arr[arr[:, 4] >= self.conf_threshold]
-            return [(float(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])) for r in keep]
+            out: list[tuple[float, float, float, float, float, int | None]] = [
+                (float(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]), int(r[5]) if self.multiclass else None)
+                for r in keep
+            ]
+            return self._suppress_cross_class(out) if self.multiclass else out
 
         # Trường hợp 2: đầu ra thô Ultralytics -> (4+nc, N) hoặc (N, 4+nc)
-        if (arr.shape[0] < arr.shape[1] and arr.shape[0] >= 5) or (arr.shape[0] == 5 and arr.shape[1] != 5):
+        expected_c = (4 + len(self.classes)) if self.multiclass else 5
+        if arr.shape[0] == expected_c and arr.shape[1] != expected_c:
+            arr = arr.T
+        elif arr.shape[0] < arr.shape[1] and arr.shape[0] >= 5:
+            arr = arr.T
+        elif arr.shape[1] == 6 and arr.shape[0] >= 5 and bool(np.all((arr[4:, :] >= 0.0) & (arr[4:, :] <= 1.0))):
             arr = arr.T
         if arr.shape[1] < 5:
             return []
-        scores = arr[:, 4:].max(axis=1)
+
+        cls_scores = arr[:, 4:]
+        if self.multiclass:
+            cls_ids = cls_scores.argmax(axis=1)
+            scores = cls_scores[np.arange(len(arr)), cls_ids]
+            mask = scores >= self.conf_threshold
+            if not mask.any():
+                return []
+            sel = arr[mask]
+            sel_scores = scores[mask]
+            sel_cids = cls_ids[mask]
+            cx, cy, bw, bh = sel[:, 0], sel[:, 1], sel[:, 2], sel[:, 3]
+            x1 = cx - bw / 2.0
+            y1 = cy - bh / 2.0
+            x2 = cx + bw / 2.0
+            y2 = cy + bh / 2.0
+            candidates: list[tuple[float, float, float, float, float, int | None]] = []
+            for cid in np.unique(sel_cids):
+                idx_c = np.nonzero(sel_cids == cid)[0]
+                boxes_xywh = np.stack([x1[idx_c], y1[idx_c], bw[idx_c], bh[idx_c]], axis=1).tolist()
+                idxs = cv2.dnn.NMSBoxes(boxes_xywh, sel_scores[idx_c].tolist(), self.conf_threshold, self.iou_threshold)
+                keep_c = np.asarray(idxs).ravel().tolist() if len(idxs) > 0 else []
+                for k in keep_c:
+                    j = int(idx_c[k])
+                    candidates.append(
+                        (float(x1[j]), float(y1[j]), float(x2[j]), float(y2[j]), float(sel_scores[j]), int(cid))
+                    )
+            return self._suppress_cross_class(candidates)
+
+        scores = cls_scores.max(axis=1)
         mask = scores >= self.conf_threshold
         if not mask.any():
             return []
@@ -798,7 +905,7 @@ class YoloNoteDetector:
         boxes_xywh = np.stack([x1, y1, bw, bh], axis=1).tolist()
         idxs = cv2.dnn.NMSBoxes(boxes_xywh, sel_scores.tolist(), self.conf_threshold, self.iou_threshold)
         keep_ids = np.asarray(idxs).ravel().tolist() if len(idxs) > 0 else []
-        return [(float(x1[i]), float(y1[i]), float(x2[i]), float(y2[i]), float(sel_scores[i])) for i in keep_ids]
+        return [(float(x1[i]), float(y1[i]), float(x2[i]), float(y2[i]), float(sel_scores[i]), None) for i in keep_ids]
 
     def detect(self, frame_bgr: np.ndarray) -> list[NoteDetection]:
         if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3 or frame_bgr.dtype != np.uint8:
@@ -810,13 +917,19 @@ class YoloNoteDetector:
         preds = self._parse_outputs(raw)
 
         dets: list[NoteDetection] = []
-        for rx1, ry1, rx2, ry2, conf in preds:
+        for rx1, ry1, rx2, ry2, conf, cid in preds:
             x1 = float(np.clip((rx1 - left) / scale, 0.0, w0 - 1.0))
             y1 = float(np.clip((ry1 - top) / scale, 0.0, h0 - 1.0))
             x2 = float(np.clip((rx2 - left) / scale, 0.0, w0 - 1.0))
             y2 = float(np.clip((ry2 - top) / scale, 0.0, h0 - 1.0))
             if x2 - x1 < 12.0 or y2 - y1 < 12.0:
                 continue
+            cls_id = cid if self.multiclass else None
+            cls_name = (
+                self.classes[cid]
+                if (self.multiclass and cid is not None and 0 <= cid < len(self.classes))
+                else None
+            )
             # Giữ nguyên thứ tự góc trục khung hình (TL, TR, BR, BL) để tờ gấp gần vuông (w ≈ h)
             # không bị lật góc 90° qua lại giữa các khung làm Aggregator hủy phiếu vì vượt ROT_SKIP_DEG.
             corners = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
@@ -826,33 +939,65 @@ class YoloNoteDetector:
                 corner_conf=np.ones(4, dtype=np.float32),
                 score=float(min(1.0, conf)),
                 hand_contact=0.0,
-                source="yolo",
+                source="yolo9" if self.multiclass else "yolo",
+                cls_id=cls_id,
+                cls_name=cls_name,
             ))
         dets.sort(key=lambda d: -d.score)
         dets = dets[: self.max_notes]
         self.last_ms = (time.perf_counter() - t0) * 1000.0
-        self.last_info = {"mode": "yolo", "n_tracked": len(dets)}
+        self.last_info = {"mode": "yolo9" if self.multiclass else "yolo", "n_tracked": len(dets)}
         return dets
 
 
-def create_detector(kind: str = "auto", **kwargs) -> NoteDetector:
+def _yolo9_ready(path: Path) -> bool:
+    return path.exists() and path.stat().st_size > 0 and path.with_suffix(".classes.json").exists()
+
+
+def yolo9_available(path: Path | None = None) -> bool:
+    """Kiểm tra máy hiện có sẵn mô hình YOLO 9 lớp thử nghiệm tiền chồng hay không."""
     from app import config
 
+    return _yolo9_ready(Path(path or config.YOLO9_OVERLAP_PATH))
+
+
+def create_detector(kind: str = "auto", overlap_mode: bool | None = None, **kwargs) -> NoteDetector:
+    from app import config
+
+    has_explicit_yolo = "yolo_path" in kwargs and kwargs["yolo_path"] is not None
+    has_explicit_yolo9 = "yolo9_path" in kwargs and kwargs["yolo9_path"] is not None
     yolo_path = Path(kwargs.pop("yolo_path", None) or config.YOLO_DETECTOR_PATH)
+    yolo9_path = Path(kwargs.pop("yolo9_path", None) or config.YOLO9_OVERLAP_PATH)
+    use_overlap = config.OVERLAP_MODE_DEFAULT if overlap_mode is None else bool(overlap_mode)
     max_notes = kwargs.get("max_notes")
     if max_notes is None and isinstance(kwargs.get("params"), ClassicParams):
         max_notes = kwargs["params"].max_notes
     if kind == "auto":
-        kind = "yolo" if (yolo_path.exists() and yolo_path.stat().st_size > 0) else "classic"
+        if use_overlap and (not has_explicit_yolo or has_explicit_yolo9) and _yolo9_ready(yolo9_path):
+            kind = "yolo9"
+        elif yolo_path.exists() and yolo_path.stat().st_size > 0:
+            kind = "yolo"
+        else:
+            kind = "classic"
     if kind == "classic":
         return ClassicNoteDetector(params=kwargs.get("params"))
+    if kind == "yolo9":
+        return YoloNoteDetector(
+            model_path=kwargs.get("model_path") or yolo9_path,
+            max_notes=max_notes or config.MAX_NOTES,
+            conf_threshold=kwargs.get("conf_threshold"),
+            iou_threshold=kwargs.get("iou_threshold"),
+            input_size=kwargs.get("input_size"),
+            cross_class_iou=kwargs.get("cross_class_iou"),
+        )
     if kind == "yolo":
         return YoloNoteDetector(
-            model_path=kwargs.get("model_path", yolo_path),
+            model_path=kwargs.get("model_path") or yolo_path,
             max_notes=max_notes or 5,
             conf_threshold=kwargs.get("conf_threshold"),
             iou_threshold=kwargs.get("iou_threshold"),
             input_size=kwargs.get("input_size"),
+            cross_class_iou=kwargs.get("cross_class_iou"),
         )
     raise ValueError(f"kind không hợp lệ: {kind!r}")
 

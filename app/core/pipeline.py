@@ -69,7 +69,56 @@ def _shift_detection(det: NoteDetection, dx: int, dy: int) -> NoteDetection:
         score=det.score,
         hand_contact=det.hand_contact,
         source=det.source,
+        cls_id=det.cls_id,
+        cls_name=det.cls_name,
     )
+
+
+def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    union = area_a + area_b - inter
+    return float(inter / union) if union > 0.0 else 0.0
+
+
+def _yolo9_classify_result(label: str, score: float) -> ClassifyResult:
+    conf = float(score)
+    if label == config.NOT_MONEY_CLASS:
+        status = "not_money"
+    elif conf >= config.YOLO9_OK_CONF:
+        status = "ok"
+    else:
+        status = "uncertain"
+    value = config.class_to_value(label) if status == "ok" else 0
+    return ClassifyResult(
+        label=label,
+        confidence=conf,
+        status=status,
+        value=value,
+        runner_up=("", 0.0),
+        probs=np.empty(0, dtype=np.float32),
+    )
+
+
+def _update_verdict(v: _Verdict, res: ClassifyResult, reasons: tuple[str, ...]) -> None:
+    v.n += 1
+    sure_not_money = (
+        res.status == "not_money"
+        and res.confidence >= config.HIDE_NOT_MONEY_CONF
+        and not (res.runner_up[1] >= 0.25 and res.confidence < 0.70)
+    )
+    v.nm = v.nm + 1 if sure_not_money else 0
+    votable = not any(r in config.NO_VOTE_REASONS for r in reasons)   # khung bị bỏ phiếu thì không tính
+    if res.status == "ok" and res.confidence >= config.SETTLE_CONF and votable:
+        v.streak = v.streak + 1 if res.label == v.label else 1
+        v.label = res.label
+    else:
+        v.streak, v.label = 0, ""
 
 
 def _quad_iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -125,32 +174,57 @@ class Pipeline:
     """
 
     def __init__(self, classifier, detector=None, max_notes: int = config.MAX_NOTES,
-                 classify_every: int = config.CLASSIFY_EVERY):
+                 classify_every: int = config.CLASSIFY_EVERY,
+                 overlap_mode: bool = config.OVERLAP_MODE_DEFAULT):
         self.classifier = classifier
         self.max_notes = max_notes
         if detector is None:
-            params = ClassicParams(
-                max_notes=max_notes + config.DETECT_EXTRA,
-                work_width=config.DETECT_WORK_WIDTH,
-                refine=config.DETECT_REFINE,
-                temporal=config.DETECT_TEMPORAL,
-                full_every=config.DETECT_FULL_EVERY,
-                n_thresholds=config.DETECT_N_THRESHOLDS,
-                smooth_alpha=config.DETECT_SMOOTH_ALPHA,
-                fast_px=config.DETECT_FAST_PX,
-            )
-            detector = create_detector(config.DETECTOR_KIND, params=params, max_notes=max_notes + config.DETECT_EXTRA)
+            detector = self.build_detector(max_notes=max_notes, overlap_mode=overlap_mode)
         self.detector = detector
-        self.detector_kind = "yolo" if isinstance(self.detector, YoloNoteDetector) else "classic"
+        self.detector_kind = self._kind_of(self.detector)
         self.classify_every = max(1, int(classify_every))
         self.hide_not_money = config.HIDE_NOT_MONEY
-        self.use_roi = False if self.detector_kind == "yolo" else config.USE_ROI
+        self.use_roi = False if self.detector_kind in ("yolo", "yolo9") else config.USE_ROI
         self.roi_box = config.ROI_BOX
         self._gate = _MotionGate()
         self._last_n = 0                   # số vật bộ tìm trả về ở khung trước (0 = đang rảnh)
         self._frame_no = 0
         self._verdicts: list[_Verdict] = []
         self.debug: list[dict] = []        # ứng viên khung gần nhất (kể cả bị ẩn) — cho tools/debug_detect.py
+
+    @staticmethod
+    def _kind_of(detector) -> str:
+        if isinstance(detector, YoloNoteDetector) and getattr(detector, "multiclass", False):
+            return "yolo9"
+        if isinstance(detector, YoloNoteDetector):
+            return "yolo"
+        return "classic"
+
+    @staticmethod
+    def build_detector(max_notes: int = config.MAX_NOTES, overlap_mode: bool = config.OVERLAP_MODE_DEFAULT):
+        params = ClassicParams(
+            max_notes=max_notes + config.DETECT_EXTRA,
+            work_width=config.DETECT_WORK_WIDTH,
+            refine=config.DETECT_REFINE,
+            temporal=config.DETECT_TEMPORAL,
+            full_every=config.DETECT_FULL_EVERY,
+            n_thresholds=config.DETECT_N_THRESHOLDS,
+            smooth_alpha=config.DETECT_SMOOTH_ALPHA,
+            fast_px=config.DETECT_FAST_PX,
+        )
+        return create_detector(
+            config.DETECTOR_KIND,
+            overlap_mode=overlap_mode,
+            params=params,
+            max_notes=max_notes + config.DETECT_EXTRA,
+        )
+
+    def set_detector(self, detector) -> str:
+        """Thay bộ tìm tờ (chuyển nóng giữa v2 chuẩn và YOLO 9 lớp thử nghiệm) rồi làm mới trạng thái."""
+        self.detector = detector
+        self.detector_kind = self._kind_of(detector)
+        self.reset()
+        return self.detector_kind
 
     def reset(self) -> None:
         self._verdicts = []
@@ -205,10 +279,26 @@ class Pipeline:
         verdicts = [self._verdict_for(n.corners) for n in notes]
         self._verdicts = [v for v in self._verdicts if self._frame_no - v.last <= 15]
 
-        # Phân loại: tới lượt, hoặc vật còn mới (cần kết quả nhanh). Vật đã ẩn / đã chắc chắn chỉ kiểm tra lại thưa.
+        # Phân loại:
+        # - Chế độ Smart Hybrid (YOLO9 + Classifier v2): tờ ĐANG CHỒNG/XÒE (IoU >= YOLO9_OVERLAP_IOU với tờ khác)
+        #   dùng trực tiếp nhãn YOLO9 1 tầng để không bị dính ảnh tờ bên cạnh; tờ ĐỨNG RIÊNG dùng Classifier v2
+        #   (chính xác 92.9% tiền lẻ và lọc 0% báo giả trên nền).
+        results: list[ClassifyResult | None] = [None] * len(notes)
+        overlapped = [
+            any(
+                j != i and _box_iou(notes[i].box, notes[j].box) >= config.YOLO9_OVERLAP_IOU
+                for j in range(len(notes))
+            )
+            for i in range(len(notes))
+        ]
         to_classify = []
-        for i, (r, v) in enumerate(zip(rects, verdicts)):
+        for i, (note, r, v) in enumerate(zip(notes, rects, verdicts)):
             if "too_small" in r.reasons:
+                continue
+            if note.cls_name is not None and (overlapped[i] or self.classifier is None):
+                res = _yolo9_classify_result(note.cls_name, note.score)
+                results[i] = res
+                _update_verdict(v, res, r.reasons)
                 continue
             if v.rejected:
                 due = regular and step % config.REJECT_RECHECK == 0
@@ -218,25 +308,11 @@ class Pipeline:
                 due = regular or v.n < config.FAST_START_CLASSIFY
             if due:
                 to_classify.append(i)
-        results: list[ClassifyResult | None] = [None] * len(notes)
         if to_classify:
             out = self.classifier.predict_batch([rects[i].image for i in to_classify])
             for i, res in zip(to_classify, out):
                 results[i] = res
-                v = verdicts[i]
-                v.n += 1
-                sure_not_money = (
-                    res.status == "not_money"
-                    and res.confidence >= config.HIDE_NOT_MONEY_CONF
-                    and not (res.runner_up[1] >= 0.25 and res.confidence < 0.70)
-                )
-                v.nm = v.nm + 1 if sure_not_money else 0
-                votable = not any(r in config.NO_VOTE_REASONS for r in rects[i].reasons)   # khung bị bỏ phiếu thì không tính
-                if res.status == "ok" and res.confidence >= config.SETTLE_CONF and votable:
-                    v.streak = v.streak + 1 if res.label == v.label else 1
-                    v.label = res.label
-                else:
-                    v.streak, v.label = 0, ""
+                _update_verdict(verdicts[i], res, rects[i].reasons)
         t3 = time.perf_counter()
 
         keep = [i for i in range(len(notes))

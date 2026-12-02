@@ -14,13 +14,17 @@ from tools.quick_label import (
     CLASS_TO_ID,
     MONEY_CLASSES,
     MONEY_DIR_NAME,
+    OVERLAP_DIR_NAME,
     canvas_box_to_yolo,
     clear_label_file,
     collect_dataset_stats,
+    collect_overlap_stats,
     discover_background_images,
     discover_money_images,
+    discover_overlap_images,
     load_yolo_labels,
     package_dataset_zip,
+    package_overlap_zip,
     save_yolo_labels,
     yolo_box_to_canvas,
 )
@@ -116,3 +120,49 @@ def test_package_dataset_zip_ascii_and_resize(tmp_path: Path) -> None:
             with Image.open(f) as zipped_im:
                 assert max(zipped_im.size) == 1280
                 assert zipped_im.size == (1280, 853)
+
+
+def test_overlap_multi_box_discover_and_package_zip(tmp_path: Path) -> None:
+    overlap_dir = tmp_path / OVERLAP_DIR_NAME
+    labels_dir = tmp_path / "_yolo_labels_overlap"
+    zip_out = tmp_path / "fan_overlap_dataset.zip"
+
+    _make_rgb_image(overlap_dir / "fan_01.jpg", (1920, 1080), (150, 140, 130))
+    _make_rgb_image(overlap_dir / "fan_02.jpg", (1920, 1080), (140, 150, 160))
+
+    items = discover_overlap_images(overlap_dir, labels_dir)
+    assert [it.path.name for it in items] == ["fan_01.jpg", "fan_02.jpg"]
+
+    save_yolo_labels(
+        items[0].label_path,
+        [
+            (CLASS_TO_ID["50000"], 0.45, 0.50, 0.20, 0.30),
+            (CLASS_TO_ID["100000"], 0.55, 0.48, 0.22, 0.32),
+            (CLASS_TO_ID["200000"], 0.62, 0.52, 0.21, 0.31),
+        ],
+    )
+
+    stats = collect_overlap_stats(overlap_dir, labels_dir)
+    assert stats["images_total"] == 2
+    assert stats["images_labeled"] == 1
+    assert stats["total_boxes"] == 3
+    assert stats["per_class_boxes"]["50000"] == 1
+    assert stats["per_class_boxes"]["100000"] == 1
+    assert stats["per_class_boxes"]["200000"] == 1
+
+    summary = package_overlap_zip(overlap_dir, labels_dir, zip_out, max_side=1280)
+    assert summary["labeled_images"] == 1
+    assert summary["unlabeled_images"] == 1
+    assert summary["total_boxes"] == 3
+    assert zip_out.is_file()
+
+    with zipfile.ZipFile(zip_out, "r") as zf:
+        names = zf.namelist()
+        assert all(n.isascii() for n in names)
+        assert "fan_overlap_dataset/classes.json" in names
+        assert "fan_overlap_dataset/manifest.json" in names
+        assert "fan_overlap_dataset/overlap_money/images/overlap_0001.jpg" in names
+        assert "fan_overlap_dataset/overlap_money/labels/overlap_0001.txt" in names
+        lbl_lines = zf.read("fan_overlap_dataset/overlap_money/labels/overlap_0001.txt").decode("utf-8").strip().splitlines()
+        assert len(lbl_lines) == 3
+        assert [int(ln.split()[0]) for ln in lbl_lines] == [CLASS_TO_ID["50000"], CLASS_TO_ID["100000"], CLASS_TO_ID["200000"]]

@@ -39,9 +39,21 @@ CLASS_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(MONEY_CLASSE
 IMG_EXTS: set[str] = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
 MONEY_DIR_NAME = "ảnh nền chụp cùng tiền"
+OVERLAP_DIR_NAME = "tiền chồng"
 BG_DIR_MAP: dict[str, str] = {
     "person": "ảnh người",
     "objects": "ảnh vật",
+}
+CLASS_COLORS: dict[int, str] = {
+    0: "#cbd5e1",  # 1k
+    1: "#d97706",  # 2k
+    2: "#818cf8",  # 5k
+    3: "#facc15",  # 10k
+    4: "#38bdf8",  # 20k
+    5: "#f472b6",  # 50k
+    6: "#22c55e",  # 100k
+    7: "#fb923c",  # 200k
+    8: "#2dd4bf",  # 500k
 }
 
 YoloBox = tuple[int, float, float, float, float]
@@ -76,6 +88,17 @@ def discover_money_images(money_dir: Path, labels_dir: Path) -> list[ImageItem]:
             if _is_image_file(img_path):
                 lbl_path = labels_dir / denom / f"{img_path.stem}.txt"
                 items.append(ImageItem(path=img_path, denomination=denom, class_id=cls_id, label_path=lbl_path))
+    return items
+
+
+def discover_overlap_images(overlap_dir: Path, labels_dir: Path) -> list[ImageItem]:
+    """Quét ảnh nhiều tờ tiền chồng/xòe trong 1 thư mục phẳng (nhiều mệnh giá trên cùng ảnh)."""
+    if not overlap_dir.is_dir():
+        return []
+    items: list[ImageItem] = []
+    for img_path in sorted((p for p in overlap_dir.rglob("*") if _is_image_file(p)), key=lambda p: p.name.lower()):
+        lbl_path = labels_dir / f"{img_path.stem}.txt"
+        items.append(ImageItem(path=img_path, denomination="multi", class_id=5, label_path=lbl_path))
     return items
 
 
@@ -296,12 +319,111 @@ def package_dataset_zip(
     }
 
 
-def _format_vnd(denom: str) -> str:
+def collect_overlap_stats(overlap_dir: Path, labels_dir: Path) -> dict:
+    """Thu thập thống kê bộ ảnh chồng/xòe nhiều tờ tiền."""
+    items = discover_overlap_images(overlap_dir, labels_dir)
+    per_class_boxes: dict[str, int] = {c: 0 for c in MONEY_CLASSES}
+    labeled_images = 0
+    total_boxes = 0
+    for item in items:
+        boxes = load_yolo_labels(item.label_path)
+        if boxes:
+            labeled_images += 1
+            total_boxes += len(boxes)
+            for cls_id, *_ in boxes:
+                if 0 <= cls_id < len(MONEY_CLASSES):
+                    per_class_boxes[MONEY_CLASSES[cls_id]] += 1
+    return {
+        "overlap_dir": str(overlap_dir),
+        "labels_dir": str(labels_dir),
+        "images_total": len(items),
+        "images_labeled": labeled_images,
+        "images_unlabeled": len(items) - labeled_images,
+        "total_boxes": total_boxes,
+        "per_class_boxes": per_class_boxes,
+    }
+
+
+def package_overlap_zip(
+    overlap_dir: Path,
+    labels_dir: Path,
+    zip_out: Path,
+    max_side: int = 1280,
+    jpeg_quality: int = 92,
+) -> dict:
+    """Đóng gói ảnh nhiều tờ tiền chồng/xòe đã gán nhãn thành file ZIP đường dẫn ASCII cho Colab."""
+    items = discover_overlap_images(overlap_dir, labels_dir)
+    zip_out.parent.mkdir(parents=True, exist_ok=True)
+    per_class_boxes: dict[str, int] = {c: 0 for c in MONEY_CLASSES}
+    file_mapping: list[dict] = []
+    labeled_images = 0
+    unlabeled_images = 0
+    total_boxes = 0
+
+    with zipfile.ZipFile(zip_out, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "fan_overlap_dataset/classes.json",
+            json.dumps({"classes": MONEY_CLASSES}, ensure_ascii=False, indent=2),
+        )
+        seq = 0
+        for item in items:
+            boxes = load_yolo_labels(item.label_path)
+            if not boxes:
+                unlabeled_images += 1
+                continue
+            seq += 1
+            stem = f"overlap_{seq:04d}"
+            img_arc = f"fan_overlap_dataset/overlap_money/images/{stem}.jpg"
+            lbl_arc = f"fan_overlap_dataset/overlap_money/labels/{stem}.txt"
+
+            im = load_image_rgb(item.path)
+            zf.writestr(img_arc, _encode_jpeg_bytes(im, max_side=max_side, quality=jpeg_quality))
+            lbl_txt = "\n".join(f"{c} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}" for c, xc, yc, bw, bh in boxes) + "\n"
+            zf.writestr(lbl_arc, lbl_txt.encode("utf-8"))
+
+            labeled_images += 1
+            total_boxes += len(boxes)
+            denoms = []
+            for cls_id, *_ in boxes:
+                if 0 <= cls_id < len(MONEY_CLASSES):
+                    cname = MONEY_CLASSES[cls_id]
+                    per_class_boxes[cname] += 1
+                    denoms.append(cname)
+            file_mapping.append({"archive": img_arc, "source": str(item.path), "boxes": len(boxes), "classes": denoms})
+
+        manifest = {
+            "labeled_images": labeled_images,
+            "unlabeled_images": unlabeled_images,
+            "total_boxes": total_boxes,
+            "per_class_boxes": per_class_boxes,
+            "max_side": max_side,
+            "files": file_mapping,
+        }
+        zf.writestr(
+            "fan_overlap_dataset/manifest.json",
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+        )
+
+    return {
+        "zip_path": str(zip_out),
+        "labeled_images": labeled_images,
+        "unlabeled_images": unlabeled_images,
+        "total_boxes": total_boxes,
+        "per_class_boxes": per_class_boxes,
+        "max_side": max_side,
+    }
+
+
+def _format_vnd(denom: str | int) -> str:
     return f"{int(denom):,}".replace(",", ".") + " đ"
 
 
+def _short_denom(denom: str) -> str:
+    return f"{int(denom) // 1000}k"
+
+
 class QuickLabelApp:
-    """Giao diện Tkinter kéo khung bounding box nhanh cho 9 mệnh giá tiền."""
+    """Giao diện Tkinter kéo khung bounding box nhanh cho 9 mệnh giá tiền (đơn tờ & chồng/xòe nhiều tờ)."""
 
     BG_DARK = "#0f172a"
     BG_PANEL = "#1e293b"
@@ -312,7 +434,15 @@ class QuickLabelApp:
     BOX_DRAG = "#facc15"
     CROSSHAIR = "#64748b"
 
-    def __init__(self, root_dir: Path, labels_dir: Path, zip_out: Path, max_side: int) -> None:
+    def __init__(
+        self,
+        root_dir: Path,
+        labels_dir: Path,
+        zip_out: Path,
+        max_side: int,
+        overlap_mode: bool = False,
+        overlap_dir: Path | None = None,
+    ) -> None:
         import tkinter as tk
         from tkinter import messagebox
         from PIL import ImageTk
@@ -325,16 +455,26 @@ class QuickLabelApp:
         self.labels_dir = labels_dir
         self.zip_out = zip_out
         self.max_side = max_side
+        self.overlap_mode = overlap_mode
+        self.overlap_dir = overlap_dir or (root_dir / OVERLAP_DIR_NAME)
+        self.active_class_id = 5  # mặc định 50.000đ ở chế độ nhiều mệnh giá
+        self.class_buttons: dict[int, object] = {}
 
-        self.items = discover_money_images(root_dir / MONEY_DIR_NAME, labels_dir)
-        self.bg_stats = discover_background_images(root_dir)
-        if not self.items:
-            raise FileNotFoundError(f"Không tìm thấy ảnh mệnh giá nào trong: {root_dir / MONEY_DIR_NAME}")
+        if self.overlap_mode:
+            self.items = discover_overlap_images(self.overlap_dir, labels_dir)
+            if not self.items:
+                raise FileNotFoundError(f"Không tìm thấy ảnh nào trong: {self.overlap_dir}")
+        else:
+            self.items = discover_money_images(root_dir / MONEY_DIR_NAME, labels_dir)
+            self.bg_stats = discover_background_images(root_dir)
+            if not self.items:
+                raise FileNotFoundError(f"Không tìm thấy ảnh mệnh giá nào trong: {root_dir / MONEY_DIR_NAME}")
 
         self.win = tk.Tk()
-        self.win.title("Kéo khung nhanh YOLO — Tiền VNĐ (D:\\img)")
-        self.win.geometry("1220x820")
-        self.win.minsize(960, 640)
+        title_suffix = "Chế độ NHIỀU TỜ CHỒNG / XÒE (phím 1-9)" if self.overlap_mode else "Tiền VNĐ (D:\\img)"
+        self.win.title(f"Kéo khung nhanh YOLO — {title_suffix}")
+        self.win.geometry("1260x860")
+        self.win.minsize(980, 680)
         self.win.configure(bg=self.BG_DARK)
 
         self.index = self._find_first_unlabeled(0)
@@ -368,7 +508,7 @@ class QuickLabelApp:
         top.pack(fill=tk.X)
 
         self.lbl_denom = tk.Label(
-            top, text="", font=("Segoe UI", 16, "bold"), bg="#0284c7", fg="white", padx=12, pady=4
+            top, text="", font=("Segoe UI", 15, "bold"), bg="#0284c7", fg="white", padx=12, pady=4
         )
         self.lbl_denom.pack(side=tk.LEFT)
 
@@ -385,6 +525,32 @@ class QuickLabelApp:
         )
         self.lbl_file.pack(side=tk.RIGHT)
 
+        if self.overlap_mode:
+            palette = tk.Frame(self.win, bg="#111827", padx=12, pady=6)
+            palette.pack(fill=tk.X)
+            tk.Label(
+                palette,
+                text="Chọn mệnh giá đang vẽ (phím 1–9):",
+                font=("Segoe UI", 10, "bold"),
+                bg="#111827",
+                fg=self.FG_MUTED,
+            ).pack(side=tk.LEFT, padx=(0, 8))
+            for idx, denom in enumerate(MONEY_CLASSES):
+                btn = tk.Button(
+                    palette,
+                    text=f"[{idx + 1}] {_short_denom(denom)}",
+                    font=("Segoe UI", 10, "bold"),
+                    bd=2,
+                    relief=tk.FLAT,
+                    padx=10,
+                    pady=4,
+                    cursor="hand2",
+                    command=lambda cid=idx: self.select_class(cid),
+                )
+                btn.pack(side=tk.LEFT, padx=3)
+                self.class_buttons[idx] = btn
+            self._update_class_buttons()
+
         self.canvas = tk.Canvas(self.win, bg="#020617", highlightthickness=0, cursor="crosshair")
         self.canvas.pack(fill=tk.BOTH, expand=True, padx=10, pady=(8, 4))
 
@@ -395,8 +561,12 @@ class QuickLabelApp:
         tk.Button(
             ctrl, text="← Trước (A)", bg="#334155", fg=self.FG_TEXT, command=self.prev_image, **btn_cfg
         ).pack(side=tk.LEFT, padx=(0, 6))
+        if self.overlap_mode:
+            tk.Button(
+                ctrl, text="Hoàn tác 1 khung (Z)", bg="#d97706", fg="white", command=self.undo_last_box, **btn_cfg
+            ).pack(side=tk.LEFT, padx=6)
         tk.Button(
-            ctrl, text="Xóa khung (R)", bg="#dc2626", fg="white", command=self.clear_boxes, **btn_cfg
+            ctrl, text="Xóa hết khung (R)", bg="#dc2626", fg="white", command=self.clear_boxes, **btn_cfg
         ).pack(side=tk.LEFT, padx=6)
         tk.Button(
             ctrl, text="Lưu & Tiếp (Space)", bg="#16a34a", fg="white", command=self.save_and_next, **btn_cfg
@@ -405,28 +575,33 @@ class QuickLabelApp:
             ctrl, text="Ảnh chưa gán (N)", bg="#0284c7", fg="white", command=self.jump_unlabeled, **btn_cfg
         ).pack(side=tk.LEFT, padx=6)
 
-        tk.Checkbutton(
-            ctrl,
-            text="Tự lưu & chuyển ảnh ngay khi thả chuột (Siêu nhanh)",
-            variable=self.auto_advance_var,
-            font=("Segoe UI", 10),
-            bg=self.BG_PANEL,
-            fg="#fde047",
-            selectcolor=self.BG_DARK,
-            activebackground=self.BG_PANEL,
-            activeforeground="#fde047",
-        ).pack(side=tk.LEFT, padx=14)
+        if not self.overlap_mode:
+            tk.Checkbutton(
+                ctrl,
+                text="Tự lưu & chuyển ảnh ngay khi thả chuột (Siêu nhanh)",
+                variable=self.auto_advance_var,
+                font=("Segoe UI", 10),
+                bg=self.BG_PANEL,
+                fg="#fde047",
+                selectcolor=self.BG_DARK,
+                activebackground=self.BG_PANEL,
+                activeforeground="#fde047",
+            ).pack(side=tk.LEFT, padx=14)
 
         tk.Button(
             ctrl, text="Đóng gói ZIP cho Colab (P)", bg="#7c3aed", fg="white", command=self.package_zip, **btn_cfg
         ).pack(side=tk.RIGHT)
 
+        hint_text = (
+            "Phím 1–9: chọn mệnh giá  |  Kéo chuột trái: THÊM khung tờ tiền  |  "
+            "Chuột phải / Z / Backspace: xóa khung vừa vẽ  |  R: xóa hết  |  Space / Enter / D: ảnh tiếp  |  A / ←: lùi  |  P: đóng gói ZIP"
+            if self.overlap_mode
+            else "Kéo chuột trái: vẽ khung (thay khung cũ)  |  Shift + Kéo: thêm khung thứ 2  |  "
+            "Chuột phải / R: xóa khung  |  Space / Enter / D: lưu & tiếp  |  A / ←: lùi  |  N: ảnh chưa gán  |  Esc: thoát"
+        )
         hint = tk.Label(
             self.win,
-            text=(
-                "Kéo chuột trái: vẽ khung (thay khung cũ)  |  Shift + Kéo: thêm khung thứ 2  |  "
-                "Chuột phải / R: xóa khung  |  Space / Enter / D: lưu & tiếp  |  A / ←: lùi  |  N: ảnh chưa gán  |  Esc: thoát"
-            ),
+            text=hint_text,
             font=("Segoe UI", 9),
             bg=self.BG_DARK,
             fg=self.FG_MUTED,
@@ -440,7 +615,17 @@ class QuickLabelApp:
         self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
         self.canvas.bind("<Motion>", self._on_mouse_move)
         self.canvas.bind("<Leave>", lambda _e: self.canvas.delete("crosshair"))
-        self.canvas.bind("<ButtonPress-3>", lambda _e: self.clear_boxes())
+        if self.overlap_mode:
+            self.canvas.bind("<ButtonPress-3>", lambda _e: self.undo_last_box())
+            self.win.bind("<z>", lambda _e: self.undo_last_box())
+            self.win.bind("<Z>", lambda _e: self.undo_last_box())
+            self.win.bind("<BackSpace>", lambda _e: self.undo_last_box())
+            for idx in range(len(MONEY_CLASSES)):
+                key = str(idx + 1)
+                self.win.bind(key, lambda _e, cid=idx: self.select_class(cid))
+                self.win.bind(f"<KP_{key}>", lambda _e, cid=idx: self.select_class(cid))
+        else:
+            self.canvas.bind("<ButtonPress-3>", lambda _e: self.clear_boxes())
         self.canvas.bind("<Configure>", self._on_canvas_configure)
 
         self.win.bind("<space>", lambda _e: self.save_and_next())
@@ -460,6 +645,20 @@ class QuickLabelApp:
         self.win.bind("<P>", lambda _e: self.package_zip())
         self.win.bind("<Escape>", lambda _e: self.win.destroy())
 
+    def select_class(self, class_id: int) -> None:
+        if 0 <= class_id < len(MONEY_CLASSES):
+            self.active_class_id = class_id
+            self._update_class_buttons()
+            self._refresh_header()
+
+    def _update_class_buttons(self) -> None:
+        for idx, btn in self.class_buttons.items():
+            color = CLASS_COLORS.get(idx, self.BOX_SAVED)
+            if idx == self.active_class_id:
+                btn.config(bg=color, fg="#020617", relief=self._tk.SOLID)
+            else:
+                btn.config(bg="#1f2937", fg=color, relief=self._tk.FLAT)
+
     def _labeled_count(self) -> int:
         return sum(1 for item in self.items if load_yolo_labels(item.label_path))
 
@@ -467,12 +666,31 @@ class QuickLabelApp:
         item = self.items[self.index]
         labeled = self._labeled_count()
         total = len(self.items)
-        self.lbl_denom.config(text=f"Mệnh giá: {_format_vnd(item.denomination)} (class {item.class_id})")
-        self.lbl_progress.config(text=f"Ảnh {self.index + 1}/{total}  |  Đã gán nhãn: {labeled}/{total}")
-        if self.current_boxes:
-            self.lbl_status.config(text=f"Đã có {len(self.current_boxes)} khung ✓", fg=self.BOX_SAVED)
+        if self.overlap_mode:
+            cur_denom = MONEY_CLASSES[self.active_class_id]
+            cur_color = CLASS_COLORS.get(self.active_class_id, "#0284c7")
+            self.lbl_denom.config(
+                text=f"Đang vẽ [{self.active_class_id + 1}]: {_format_vnd(cur_denom)}",
+                bg=cur_color,
+                fg="#020617",
+            )
+            self.lbl_progress.config(text=f"Ảnh {self.index + 1}/{total}  |  Đã gán: {labeled}/{total}")
+            if self.current_boxes:
+                tags = [_short_denom(MONEY_CLASSES[b[0]]) for b in self.current_boxes if 0 <= b[0] < len(MONEY_CLASSES)]
+                total_vnd = sum(int(MONEY_CLASSES[b[0]]) for b in self.current_boxes if 0 <= b[0] < len(MONEY_CLASSES))
+                self.lbl_status.config(
+                    text=f"{len(self.current_boxes)} tờ: {' + '.join(tags)} = {_format_vnd(total_vnd)} ✓",
+                    fg=self.BOX_SAVED,
+                )
+            else:
+                self.lbl_status.config(text="Chưa vẽ khung nào (bấm 1–9 chọn mệnh giá rồi kéo)", fg="#fbbf24")
         else:
-            self.lbl_status.config(text="Chưa gán nhãn", fg="#fbbf24")
+            self.lbl_denom.config(text=f"Mệnh giá: {_format_vnd(item.denomination)} (class {item.class_id})")
+            self.lbl_progress.config(text=f"Ảnh {self.index + 1}/{total}  |  Đã gán nhãn: {labeled}/{total}")
+            if self.current_boxes:
+                self.lbl_status.config(text=f"Đã có {len(self.current_boxes)} khung ✓", fg=self.BOX_SAVED)
+            else:
+                self.lbl_status.config(text="Chưa gán nhãn", fg="#fbbf24")
         self.lbl_file.config(text=item.path.name)
 
     def _load_current(self) -> None:
@@ -514,18 +732,21 @@ class QuickLabelApp:
         for idx, box in enumerate(self.current_boxes):
             bx1, by1, bx2, by2 = yolo_box_to_canvas(box, x0, y0, dw, dh)
             cls_id = box[0]
-            name = MONEY_CLASSES[cls_id] if 0 <= cls_id < len(MONEY_CLASSES) else str(cls_id)
+            name = _short_denom(MONEY_CLASSES[cls_id]) if (self.overlap_mode and 0 <= cls_id < len(MONEY_CLASSES)) else (
+                MONEY_CLASSES[cls_id] if 0 <= cls_id < len(MONEY_CLASSES) else str(cls_id)
+            )
+            box_color = CLASS_COLORS.get(cls_id, self.BOX_SAVED) if self.overlap_mode else self.BOX_SAVED
             self.canvas.create_rectangle(
-                bx1, by1, bx2, by2, outline=self.BOX_SAVED, width=3, tags="saved_box"
+                bx1, by1, bx2, by2, outline=box_color, width=3, tags="saved_box"
             )
             tag_text = f" {name} (#{idx + 1}) "
             self.canvas.create_rectangle(
                 bx1, max(0, by1 - 22), bx1 + len(tag_text) * 8, by1,
-                fill=self.BOX_SAVED, outline="", tags="saved_box"
+                fill=box_color, outline="", tags="saved_box"
             )
             self.canvas.create_text(
                 bx1 + 4, max(2, by1 - 19), anchor=self._tk.NW, text=tag_text,
-                fill="#052e16", font=("Segoe UI", 9, "bold"), tags="saved_box"
+                fill="#020617", font=("Segoe UI", 9, "bold"), tags="saved_box"
             )
 
     def _on_mouse_move(self, event) -> None:
@@ -546,9 +767,10 @@ class QuickLabelApp:
             return
         if self.drag_rect_id is not None:
             self.canvas.delete(self.drag_rect_id)
+        drag_color = CLASS_COLORS.get(self.active_class_id, self.BOX_DRAG) if self.overlap_mode else self.BOX_DRAG
         self.drag_rect_id = self.canvas.create_rectangle(
             self.drag_start[0], self.drag_start[1], event.x, event.y,
-            outline=self.BOX_DRAG, width=2, dash=(6, 4),
+            outline=drag_color, width=2, dash=(6, 4),
         )
         self._on_mouse_move(event)
 
@@ -563,11 +785,12 @@ class QuickLabelApp:
 
         x0, y0, dw, dh = self.img_rect
         item = self.items[self.index]
-        box = canvas_box_to_yolo(sx, sy, float(event.x), float(event.y), x0, y0, dw, dh, item.class_id)
+        target_cls = self.active_class_id if self.overlap_mode else item.class_id
+        box = canvas_box_to_yolo(sx, sy, float(event.x), float(event.y), x0, y0, dw, dh, target_cls)
         if box is None:
             return
 
-        append_mode = bool(event.state & 0x0001)  # Shift + kéo chuột để thêm khung thứ 2
+        append_mode = self.overlap_mode or bool(event.state & 0x0001)
         if append_mode:
             self.current_boxes.append(box)
         else:
@@ -577,8 +800,20 @@ class QuickLabelApp:
         self._refresh_header()
         self._draw_saved_boxes()
 
-        if self.auto_advance_var.get():
+        if not self.overlap_mode and self.auto_advance_var.get():
             self._advance_after_save()
+
+    def undo_last_box(self) -> None:
+        if not self.current_boxes:
+            return
+        item = self.items[self.index]
+        self.current_boxes.pop()
+        if self.current_boxes:
+            save_yolo_labels(item.label_path, self.current_boxes)
+        else:
+            clear_label_file(item.label_path)
+        self._refresh_header()
+        self._draw_saved_boxes()
 
     def clear_boxes(self) -> None:
         item = self.items[self.index]
@@ -598,7 +833,7 @@ class QuickLabelApp:
             self.prompted_complete = True
             if self._messagebox.askyesno(
                 "Hoàn tất gán nhãn!",
-                f"Bạn đã gán nhãn xong toàn bộ {len(self.items)}/{len(self.items)} ảnh tiền!\n\n"
+                f"Bạn đã gán nhãn xong toàn bộ {len(self.items)}/{len(self.items)} ảnh!\n\n"
                 "Bạn có muốn đóng gói ngay thành file ZIP cho Google Colab không?",
             ):
                 self.package_zip()
@@ -619,9 +854,14 @@ class QuickLabelApp:
         self.win.config(cursor="watch")
         self.win.update_idletasks()
         try:
-            summary = package_dataset_zip(
-                self.root_dir, self.labels_dir, self.zip_out, max_side=self.max_side
-            )
+            if self.overlap_mode:
+                summary = package_overlap_zip(
+                    self.overlap_dir, self.labels_dir, self.zip_out, max_side=self.max_side
+                )
+            else:
+                summary = package_dataset_zip(
+                    self.root_dir, self.labels_dir, self.zip_out, max_side=self.max_side
+                )
         except Exception as exc:
             self._messagebox.showerror("Lỗi đóng gói ZIP", str(exc))
             return
@@ -629,20 +869,39 @@ class QuickLabelApp:
             self.win.config(cursor="")
 
         size_mb = self.zip_out.stat().st_size / (1024 * 1024)
-        self._messagebox.showinfo(
-            "Đóng gói thành công!",
-            f"Đã xuất file:\n{summary['zip_path']} ({size_mb:.1f} MB)\n\n"
-            f"- Ảnh tiền đã gán nhãn: {summary['labeled_money']}/{summary['labeled_money'] + summary['unlabeled_money']}\n"
-            f"- Ảnh người (nền): {summary['bg_person']}\n"
-            f"- Ảnh vật (nền): {summary['bg_objects']}\n\n"
-            "Hãy tải file ZIP này lên Google Drive để train trên Colab.",
-        )
+        if self.overlap_mode:
+            msg = (
+                f"Đã xuất file:\n{summary['zip_path']} ({size_mb:.1f} MB)\n\n"
+                f"- Ảnh chồng/xòe đã gán nhãn: {summary['labeled_images']}/{summary['labeled_images'] + summary['unlabeled_images']}\n"
+                f"- Tổng số khung tờ tiền đã vẽ: {summary['total_boxes']}\n\n"
+                "Báo lại Antigravity để tự upload lên Google Drive và chuẩn bị notebook Colab!"
+            )
+        else:
+            msg = (
+                f"Đã xuất file:\n{summary['zip_path']} ({size_mb:.1f} MB)\n\n"
+                f"- Ảnh tiền đã gán nhãn: {summary['labeled_money']}/{summary['labeled_money'] + summary['unlabeled_money']}\n"
+                f"- Ảnh người (nền): {summary['bg_person']}\n"
+                f"- Ảnh vật (nền): {summary['bg_objects']}\n\n"
+                "Hãy tải file ZIP này lên Google Drive để train trên Colab."
+            )
+        self._messagebox.showinfo("Đóng gói thành công!", msg)
 
     def run(self) -> None:
         self.win.mainloop()
 
 
 def _print_stats(stats: dict) -> None:
+    if "overlap_dir" in stats:
+        print(f"Thư mục ảnh chồng/xòe: {stats['overlap_dir']}")
+        print(f"Thư mục nhãn         : {stats['labels_dir']}")
+        print(
+            f"Ảnh đã gán nhãn      : {stats['images_labeled']}/{stats['images_total']} "
+            f"(còn lại {stats['images_unlabeled']}) | Tổng khung: {stats['total_boxes']}"
+        )
+        for denom, cnt in stats["per_class_boxes"].items():
+            print(f"  - {denom:>6s}: {cnt:3d} khung")
+        return
+
     print(f"Thư mục gốc : {stats['root_dir']}")
     print(f"Thư mục nhãn: {stats['labels_dir']}")
     print(
@@ -658,6 +917,8 @@ def _print_stats(stats: dict) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Kéo khung gán nhãn nhanh và đóng gói ZIP dữ liệu D:\\img")
     parser.add_argument("--root", type=Path, default=Path(r"D:\img"), help="Thư mục gốc chứa ảnh (mặc định D:\\img)")
+    parser.add_argument("--overlap", action="store_true", help="Chế độ gán nhãn nhiều tờ chồng/xòe (phím 1-9 chọn mệnh giá)")
+    parser.add_argument("--overlap-dir", type=Path, default=None, help="Thư mục ảnh chồng/xòe (mặc định <root>\\tiền chồng)")
     parser.add_argument("--labels-dir", type=Path, default=None, help="Thư mục lưu nhãn YOLO (.txt)")
     parser.add_argument("--zip-out", type=Path, default=None, help="Đường dẫn file ZIP đầu ra cho Colab")
     parser.add_argument("--max-side", type=int, default=1280, help="Giới hạn cạnh dài khi nén ZIP (mặc định 1280)")
@@ -666,8 +927,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root_dir: Path = args.root
-    labels_dir: Path = args.labels_dir or (root_dir / "_yolo_labels")
-    zip_out: Path = args.zip_out or (root_dir / "custom_webcam_dataset.zip")
+    if args.overlap:
+        overlap_dir: Path = args.overlap_dir or (root_dir / OVERLAP_DIR_NAME)
+        labels_dir = args.labels_dir or (root_dir / "_yolo_labels_overlap")
+        zip_out = args.zip_out or (root_dir / "fan_overlap_dataset.zip")
+
+        if args.stats:
+            _print_stats(collect_overlap_stats(overlap_dir, labels_dir))
+            return 0
+        if args.package:
+            summary = package_overlap_zip(overlap_dir, labels_dir, zip_out, max_side=args.max_side)
+            size_mb = zip_out.stat().st_size / (1024 * 1024)
+            print(json.dumps({**summary, "zip_size_mb": round(size_mb, 2)}, ensure_ascii=False, indent=2))
+            return 0
+
+        app = QuickLabelApp(
+            root_dir=root_dir,
+            labels_dir=labels_dir,
+            zip_out=zip_out,
+            max_side=args.max_side,
+            overlap_mode=True,
+            overlap_dir=overlap_dir,
+        )
+        app.run()
+        return 0
+
+    labels_dir = args.labels_dir or (root_dir / "_yolo_labels")
+    zip_out = args.zip_out or (root_dir / "custom_webcam_dataset.zip")
 
     if args.stats:
         _print_stats(collect_dataset_stats(root_dir, labels_dir))

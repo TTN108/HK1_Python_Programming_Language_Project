@@ -48,6 +48,10 @@ SETTING_SOUND = "Đọc to"
 SETTING_TTA = "TTA 180°"
 SETTING_HIDE = "Ẩn vật lạ"
 SETTING_ROI = "Khung ROI"
+SETTING_OVERLAP = "Tiền chồng (thử nghiệm)"
+OVERLAP_ON_FLASH = "Đã bật Tiền chồng (thử nghiệm · YOLO 9 lớp)"
+OVERLAP_OFF_FLASH = "Đã về chế độ Chuẩn v2 (2 tầng YOLO + Classifier — ổn định)"
+OVERLAP_SWITCH_FAILED = "Không bật được chế độ Tiền chồng: {err}"
 STATUS_HIDDEN = "ẩn {n} vật không phải tiền"
 
 # --- trạng thái mô hình ------------------------------------------------------------------

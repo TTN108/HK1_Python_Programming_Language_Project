@@ -268,6 +268,7 @@ def test_total_card_hint_for_unsure_only_and_mixed():
     import customtkinter as ctk
     from app.core.aggregator import FrameState, TrackView
     from app.ui import texts
+    from app.ui.widgets.settings_panel import SettingsPanel
     from app.ui.widgets.total_card import TotalCard
 
     root = ctk.CTk()
@@ -280,6 +281,26 @@ def test_total_card_hint_for_unsure_only_and_mixed():
         tr_sure = TrackView(2, (120, 0, 220, 50), np.zeros((4, 2), np.float32), "50000", 50000, "stable", 1.0, (), True, "50000", 0.95)
         card.update_state(FrameState([tr_sure, tr_unsure], total=50000, n_sure=1, n_unsure=1, stable=True, turn_no=1))
         assert card._hint.cget("text") == texts.HINT_UNSURE
+
+        # Kiểm tra nút gạt Tiền chồng (thử nghiệm) trên SettingsPanel (dùng chung 1 cửa sổ Tk gốc)
+        sp_off = SettingsPanel(
+            root, conf=0.7, sound=True, tta=True,
+            on_conf=lambda _: None, on_sound=lambda _: None, on_tta=lambda _: None,
+            overlap_mode=False, overlap_available=False, on_overlap=lambda _: None,
+        )
+        assert sp_off._overlap.cget("state") == "disabled"
+        assert bool(sp_off._overlap.get()) is False
+
+        sp_on = SettingsPanel(
+            root, conf=0.7, sound=True, tta=True,
+            on_conf=lambda _: None, on_sound=lambda _: None, on_tta=lambda _: None,
+            overlap_mode=False, overlap_available=True, on_overlap=lambda _: None,
+        )
+        assert sp_on._overlap.cget("state") == "normal"
+        sp_on.set_overlap(True)
+        assert bool(sp_on._overlap.get()) is True
+        sp_on.set_overlap(False)
+        assert bool(sp_on._overlap.get()) is False
     finally:
         root.destroy()
 
@@ -449,3 +470,365 @@ def test_classifier_confusable_color_pair_guard_and_hflip_tta(monkeypatch, tmp_p
     res2 = clf.predict(img)
     assert calls["n"] == 1
     assert res2.status == "ok" and res2.value == 10000
+
+
+def test_yolo9_multiclass_class_aware_nms_and_cross_class_dedup(monkeypatch, tmp_path):
+    classes = ["1000", "2000", "5000", "10000", "20000", "50000", "100000", "200000", "500000"]
+    fake_onnx = tmp_path / "money_yolo9_overlap.onnx"
+    fake_onnx.write_bytes(b"dummy")
+    fake_onnx.with_suffix(".classes.json").write_text(json.dumps({"classes": classes}), encoding="utf-8")
+
+    class FakeIO:
+        name = "images"
+        shape = [1, 3, 640, 640]
+        type = "tensor(float)"
+
+    holder = {"arr": None}
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_inputs(self):
+            return [FakeIO()]
+
+        def run(self, _out, _inp):
+            return [holder["arr"]]
+
+    import onnxruntime as ort
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+
+    yolo9 = YoloNoteDetector(fake_onnx, max_notes=8, input_size=640)
+    assert yolo9.multiclass is True
+    assert yolo9.classes == tuple(classes)
+
+    # Shape (1, 13, 6): 4 box coords + 9 class scores, N=6 candidates (must NOT be misread as nms=True (N, 6))
+    arr = np.zeros((1, 13, 6), dtype=np.float32)
+    # 0: 50000 at [150, 200, 350, 300] (cx=250, cy=250, w=200, h=100), score 0.88
+    arr[0, :4, 0] = [250.0, 250.0, 200.0, 100.0]
+    arr[0, 4 + 5, 0] = 0.88
+    # 1: 50000 duplicate (same class, IoU ~0.94), lower score 0.70 -> suppressed by class-aware NMS
+    arr[0, :4, 1] = [252.0, 252.0, 200.0, 100.0]
+    arr[0, 4 + 5, 1] = 0.70
+    # 2: 100000 overlapping X-cross [195, 220, 395, 320] (cx=295, cy=270, w=200, h=100), IoU ~0.45 -> KEPT
+    arr[0, :4, 2] = [295.0, 270.0, 200.0, 100.0]
+    arr[0, 4 + 6, 2] = 0.82
+    # 3: 10000 [420, 440, 580, 520] (cx=500, cy=480, w=160, h=80), score 0.85 -> KEPT
+    arr[0, :4, 3] = [500.0, 480.0, 160.0, 80.0]
+    arr[0, 4 + 3, 3] = 0.85
+    # 4: 200000 same box [424, 442, 584, 522] (cx=504, cy=482, w=160, h=80), IoU ~0.91, score 0.42 -> SUPPRESSED
+    arr[0, :4, 4] = [504.0, 482.0, 160.0, 80.0]
+    arr[0, 4 + 7, 4] = 0.42
+    # 5: below conf threshold
+    arr[0, :4, 5] = [100.0, 100.0, 80.0, 40.0]
+    arr[0, 4 + 0, 5] = 0.10
+
+    holder["arr"] = arr
+    frame = np.zeros((640, 640, 3), dtype=np.uint8)
+    dets = yolo9.detect(frame)
+
+    assert yolo9.last_info["mode"] == "yolo9"
+    assert all(d.source == "yolo9" for d in dets)
+    labels = sorted(d.cls_name for d in dets)
+    assert labels == ["10000", "100000", "50000"]
+
+
+def test_pipeline_yolo9_one_stage_skips_classifier_and_shifts_roi(monkeypatch, tmp_path):
+    classes = ["1000", "2000", "5000", "10000", "20000", "50000", "100000", "200000", "500000"]
+    fake_onnx = tmp_path / "money_yolo9_overlap.onnx"
+    fake_onnx.write_bytes(b"dummy")
+    fake_onnx.with_suffix(".classes.json").write_text(json.dumps(classes), encoding="utf-8")
+
+    class FakeIO:
+        name = "images"
+        shape = [1, 3, 640, 640]
+        type = "tensor(float)"
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_inputs(self):
+            return [FakeIO()]
+
+        def run(self, _out, _inp):
+            # 3 fanned bills in 640x640: 50k (0.90), 100k (0.85), 200k (0.80)
+            arr = np.zeros((1, 13, 3), dtype=np.float32)
+            arr[0, :4, 0] = [200.0, 260.0, 180.0, 90.0]
+            arr[0, 4 + 5, 0] = 0.90
+            arr[0, :4, 1] = [260.0, 300.0, 180.0, 90.0]
+            arr[0, 4 + 6, 1] = 0.85
+            arr[0, :4, 2] = [320.0, 340.0, 180.0, 90.0]
+            arr[0, 4 + 7, 2] = 0.80
+            return [arr]
+
+    import onnxruntime as ort
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+
+    class SpyClassifier:
+        def __init__(self):
+            self.calls = 0
+
+        def predict_batch(self, images, bgr=False):
+            self.calls += 1
+            return []
+
+    clf = SpyClassifier()
+    det = YoloNoteDetector(fake_onnx, max_notes=8, input_size=640)
+    pipe = Pipeline(clf, detector=det, classify_every=2)
+    assert pipe.detector_kind == "yolo9"
+    assert pipe.use_roi is False
+
+    frame = np.zeros((640, 640, 3), dtype=np.uint8)
+    dets, _ = pipe.process(frame)
+    assert clf.calls == 0
+    assert len(dets) == 3
+    assert sum(d.result.value for d in dets if d.result and d.result.status == "ok") == 350000
+
+    # Force use_roi=True and verify _shift_detection preserves cls_id and cls_name
+    pipe.use_roi = True
+    dets_roi, _ = pipe.process(frame)
+    assert clf.calls == 0
+    assert len(dets_roi) == 3
+    assert sorted(d.note.cls_name for d in dets_roi) == ["100000", "200000", "50000"]
+    assert all(d.note.cls_id is not None for d in dets_roi)
+
+
+def test_create_detector_auto_priority_yolo9_then_yolo_then_classic(monkeypatch, tmp_path):
+    class FakeIO:
+        name = "images"
+        shape = [1, 3, 640, 640]
+        type = "tensor(float)"
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_inputs(self):
+            return [FakeIO()]
+
+    import onnxruntime as ort
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+
+    yolo_p = tmp_path / "note_detector_yolo.onnx"
+    yolo9_p = tmp_path / "money_yolo9_overlap.onnx"
+
+    # 1. Both missing -> classic
+    d_classic = create_detector("auto", yolo_path=yolo_p, yolo9_path=yolo9_p)
+    assert isinstance(d_classic, ClassicNoteDetector)
+
+    # 2. Default (overlap_mode=False) prefers stable 1-class yolo even when yolo9 exists
+    yolo_p.write_bytes(b"yolo")
+    yolo9_p.write_bytes(b"yolo9")
+    yolo9_p.with_suffix(".classes.json").write_text(json.dumps(["50000", "100000"]), encoding="utf-8")
+    d_default = create_detector("auto", yolo_path=yolo_p, yolo9_path=yolo9_p)
+    assert isinstance(d_default, YoloNoteDetector) and d_default.multiclass is False
+
+    # 3. overlap_mode=True prioritizes yolo9 when both .onnx and .classes.json exist
+    d_yolo9 = create_detector("auto", overlap_mode=True, yolo_path=yolo_p, yolo9_path=yolo9_p)
+    assert isinstance(d_yolo9, YoloNoteDetector) and d_yolo9.multiclass is True
+
+    # 4. overlap_mode=True WITHOUT sidecar .classes.json falls back safely to 1-class yolo
+    yolo9_p.with_suffix(".classes.json").unlink()
+    d_yolo_fb = create_detector("auto", overlap_mode=True, yolo_path=yolo_p, yolo9_path=yolo9_p)
+    assert isinstance(d_yolo_fb, YoloNoteDetector) and d_yolo_fb.multiclass is False
+
+    # 5. Explicit yolo_path=missing must return ClassicNoteDetector even when global YOLO9_OVERLAP_PATH is ready
+    yolo9_p.with_suffix(".classes.json").write_text(json.dumps(["50000", "100000"]), encoding="utf-8")
+    monkeypatch.setattr(config, "YOLO9_OVERLAP_PATH", yolo9_p)
+    d_explicit_missing = create_detector("auto", overlap_mode=True, yolo_path=tmp_path / "missing.onnx")
+    assert isinstance(d_explicit_missing, ClassicNoteDetector)
+
+
+def test_aggregator_tracks_three_overlapping_fanned_bills():
+    agg = Aggregator()
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+
+    def _yolo9_det(x1: float, y1: float, x2: float, y2: float, label: str, cid: int, conf: float) -> Detection:
+        corners = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
+        note = NoteDetection((x1, y1, x2, y2), corners, np.ones(4, np.float32), conf, 0.0,
+                             source="yolo9", cls_id=cid, cls_name=label)
+        rect = RectifiedNote(np.zeros((224, 224, 3), np.uint8), 100.0, 0.15, 0.0, (), 0.9)
+        res = ClassifyResult(label, conf, "ok", config.class_to_value(label), ("", 0.0), np.empty(0, np.float32))
+        return Detection(note, rect, res)
+
+    turns = []
+    for k in range(config.MIN_VOTES + config.TOTAL_STABLE_FRAMES + 2):
+        dx = float((k % 3) - 1) * 2.0
+        d50 = _yolo9_det(100 + dx, 120, 300 + dx, 220, "50000", 5, 0.90)
+        d100 = _yolo9_det(160 + dx, 145, 360 + dx, 245, "100000", 6, 0.88)
+        d200 = _yolo9_det(220 + dx, 170, 420 + dx, 270, "200000", 7, 0.86)
+        st = agg.update([d50, d100, d200], frame)
+        turns.extend(st.new_turns)
+
+    assert len(turns) == 1
+    assert turns[0].total == 350000
+    assert st.total == 350000
+    assert sorted(t.label for t in st.tracks) == ["100000", "200000", "50000"]
+
+
+def test_pipeline_smart_hybrid_routes_isolated_to_classifier_and_overlapped_to_yolo9(monkeypatch, tmp_path):
+    classes = ["1000", "2000", "5000", "10000", "20000", "50000", "100000", "200000", "500000"]
+    fake_onnx = tmp_path / "money_yolo9_overlap.onnx"
+    fake_onnx.write_bytes(b"dummy")
+    fake_onnx.with_suffix(".classes.json").write_text(json.dumps(classes), encoding="utf-8")
+
+    class FakeIO:
+        name = "images"
+        shape = [1, 3, 640, 640]
+        type = "tensor(float)"
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_inputs(self):
+            return [FakeIO()]
+
+        def run(self, _out, _inp):
+            # 2 overlapped bills on the left (50k + 100k) AND 1 isolated bill on the right (YOLO9 says 10k, Clf v2 corrects to 1000)
+            arr = np.zeros((1, 13, 3), dtype=np.float32)
+            arr[0, :4, 0] = [140.0, 260.0, 160.0, 80.0]   # 50k overlapped
+            arr[0, 4 + 5, 0] = 0.85
+            arr[0, :4, 1] = [190.0, 290.0, 160.0, 80.0]   # 100k overlapped
+            arr[0, 4 + 6, 1] = 0.80
+            arr[0, :4, 2] = [520.0, 500.0, 140.0, 70.0]   # isolated bill (IoU=0 with others)
+            arr[0, 4 + 3, 2] = 0.55
+            return [arr]
+
+    import onnxruntime as ort
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+
+    class SpyClassifier:
+        def __init__(self):
+            self.batch_sizes: list[int] = []
+
+        def predict_batch(self, images, bgr=False):
+            self.batch_sizes.append(len(images))
+            return [
+                ClassifyResult("1000", 0.96, "ok", 1000, ("2000", 0.02), np.zeros(10, np.float32))
+                for _ in images
+            ]
+
+    clf = SpyClassifier()
+    det = YoloNoteDetector(fake_onnx, max_notes=8, input_size=640)
+    pipe = Pipeline(clf, detector=det, classify_every=1)
+    frame = np.zeros((640, 640, 3), dtype=np.uint8)
+    dets, _ = pipe.process(frame)
+
+    # Classifier v2 MUST be called ONLY for the 1 isolated bill (not the 2 overlapped bills!)
+    assert clf.batch_sizes == [1]
+    assert len(dets) == 3
+    assert sorted(d.result.label for d in dets if d.result) == ["1000", "100000", "50000"]
+    assert sum(d.result.value for d in dets if d.result and d.result.status == "ok") == 151000
+
+
+def test_yolo9_suppresses_nested_same_class_and_mid_iou_cross_class(monkeypatch, tmp_path):
+    classes = ["1000", "2000", "5000", "10000", "20000", "50000", "100000", "200000", "500000"]
+    fake_onnx = tmp_path / "money_yolo9_overlap.onnx"
+    fake_onnx.write_bytes(b"dummy")
+    fake_onnx.with_suffix(".classes.json").write_text(json.dumps(classes), encoding="utf-8")
+
+    class FakeIO:
+        name = "images"
+        shape = [1, 3, 640, 640]
+        type = "tensor(float)"
+
+    holder = {"arr": None}
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_inputs(self):
+            return [FakeIO()]
+
+        def run(self, _out, _inp):
+            return [holder["arr"]]
+
+    import onnxruntime as ort
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+
+    yolo9 = YoloNoteDetector(fake_onnx, max_notes=8, input_size=640)
+    arr = np.zeros((1, 13, 4), dtype=np.float32)
+    # 0: big 100k [100, 100, 300, 300] (200x200)
+    arr[0, :4, 0] = [200.0, 200.0, 200.0, 200.0]
+    arr[0, 4 + 6, 0] = 0.85
+    # 1: nested inner 100k [120, 120, 240, 240] (120x120 -> IoU=0.36 < 0.38, but IoS=1.00 >= 0.68 -> MUST suppress!)
+    arr[0, :4, 1] = [180.0, 180.0, 120.0, 120.0]
+    arr[0, 4 + 6, 1] = 0.62
+    # 2: 20k [400, 350, 560, 510] (160x160)
+    arr[0, :4, 2] = [480.0, 430.0, 160.0, 160.0]
+    arr[0, 4 + 4, 2] = 0.82
+    # 3: 500k duplicate on same bill [400, 350, 610, 510] (IoU=0.64 >= 0.52 -> MUST suppress!)
+    arr[0, :4, 3] = [505.0, 430.0, 210.0, 160.0]
+    arr[0, 4 + 8, 3] = 0.48
+
+    holder["arr"] = arr
+    dets = yolo9.detect(np.zeros((640, 640, 3), dtype=np.uint8))
+    assert sorted(d.cls_name for d in dets) == ["100000", "20000"]
+
+
+def test_aggregator_dedupes_stale_ghost_nested_track_and_prevents_class_hijack():
+    agg = Aggregator()
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+
+    def _y9(x1, y1, x2, y2, label, cid, conf):
+        corners = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
+        note = NoteDetection((x1, y1, x2, y2), corners, np.ones(4, np.float32), conf, 0.0,
+                             source="yolo9", cls_id=cid, cls_name=label)
+        rect = RectifiedNote(np.zeros((224, 224, 3), np.uint8), 100.0, 0.15, 0.0, (), 0.9)
+        res = ClassifyResult(label, conf, "ok", config.class_to_value(label), ("", 0.0), np.empty(0, np.float32))
+        return Detection(note, rect, res)
+
+    # Lock a big 100k track
+    for _ in range(config.MIN_VOTES + 2):
+        st = agg.update([_y9(200, 100, 420, 420, "100000", 6, 0.90)], frame)
+    assert len(st.tracks) == 1 and st.tracks[0].label == "100000"
+
+    # Simulate a nested smaller 100k track appearing while old big track misses 1 frame -> must NOT double-count!
+    agg.update([], frame)  # old track now missed=1
+    st = agg.update([_y9(210, 110, 380, 310, "100000", 6, 0.86)], frame)
+    assert len(st.tracks) == 1
+    assert st.total == 100000
+
+    # Different bill (20k, high conf 0.85) moves slightly overlapping departed 100k spot (low IoU ~0.25) -> must NOT inherit 100k!
+    agg.update([], frame)
+    for _ in range(config.MIN_VOTES + 1):
+        st = agg.update([_y9(100, 100, 260, 320, "20000", 4, 0.85)], frame)
+    assert any(t.label == "20000" for t in st.tracks)
+
+
+def test_pipeline_hot_swap_yolo_and_yolo9(monkeypatch, tmp_path):
+    # Verify Pipeline.set_detector hot-swaps between yolo and yolo9 cleanly
+    class FakeIO:
+        name = "images"
+        shape = [1, 3, 640, 640]
+        type = "tensor(float)"
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_inputs(self):
+            return [FakeIO()]
+
+    import onnxruntime as ort
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+
+    yolo_p = tmp_path / "note_detector_yolo.onnx"
+    yolo9_p = tmp_path / "money_yolo9_overlap.onnx"
+    yolo_p.write_bytes(b"yolo")
+    yolo9_p.write_bytes(b"yolo9")
+    yolo9_p.with_suffix(".classes.json").write_text(json.dumps(["10000", "50000"]), encoding="utf-8")
+
+    class DummyClf:
+        def predict_batch(self, imgs, bgr=False):
+            return []
+
+    pipe = Pipeline(DummyClf(), detector=YoloNoteDetector(yolo_p))
+    assert pipe.detector_kind == "yolo"
+    assert pipe.set_detector(YoloNoteDetector(yolo9_p)) == "yolo9"
+    assert pipe.detector_kind == "yolo9"
+    assert pipe.set_detector(YoloNoteDetector(yolo_p)) == "yolo"
+    assert pipe.detector_kind == "yolo"
