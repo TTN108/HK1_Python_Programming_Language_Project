@@ -16,6 +16,16 @@ python -m pytest -v tests/            # chạy bộ kiểm thử tự động
 Tuỳ chọn: `python main.py --source 0` (tự bật webcam), `--source video.mp4`, `--no-sound`.
 Yêu cầu Python 3.10+ (khuyến nghị 3.12; **không dùng 3.14**).
 
+**Máy có GPU NVIDIA:** dùng file phụ thuộc GPU thay cho `requirements.txt` (không cài đồng thời runtime CPU và GPU):
+
+```bash
+pip install -r requirements-gpu.txt
+python -c "import onnxruntime as ort; print(ort.get_available_providers())"
+```
+
+Kết quả cần có `CUDAExecutionProvider`; chạy `python tools/check_env.py` để kiểm tra provider mô hình đang dùng. CUDA/cuDNN phải tương thích với phiên bản ONNX Runtime GPU đã cài.
+
+
 ## Cấu trúc thư mục
 
 ```

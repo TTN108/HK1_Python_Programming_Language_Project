@@ -1,0 +1,9 @@
+# Dùng file này THAY cho requirements.txt khi chạy trên máy có GPU NVIDIA.
+# Không cài thêm onnxruntime (bản CPU) trong cùng môi trường.
+opencv-python>=4.8
+numpy>=1.26
+pillow>=10.0
+onnxruntime-gpu>=1.17
+customtkinter>=5.2
+pyttsx3>=2.90       # tuỳ chọn: đọc to tổng tiền
+openpyxl>=3.1       # tuỳ chọn: xuất Excel

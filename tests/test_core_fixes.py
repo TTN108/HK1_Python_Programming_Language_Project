@@ -534,6 +534,7 @@ def test_yolo9_multiclass_class_aware_nms_and_cross_class_dedup(monkeypatch, tmp
 
 
 def test_pipeline_yolo9_one_stage_skips_classifier_and_shifts_roi(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "CROSSCHECK_OVERLAP", False)   # test này kiểm thiết kế 1 tầng gốc; đối chiếu 2 tầng có test riêng (test_handheld.py)
     classes = ["1000", "2000", "5000", "10000", "20000", "50000", "100000", "200000", "500000"]
     fake_onnx = tmp_path / "money_yolo9_overlap.onnx"
     fake_onnx.write_bytes(b"dummy")
@@ -617,23 +618,27 @@ def test_create_detector_auto_priority_yolo9_then_yolo_then_classic(monkeypatch,
     d_classic = create_detector("auto", yolo_path=yolo_p, yolo9_path=yolo9_p)
     assert isinstance(d_classic, ClassicNoteDetector)
 
-    # 2. Default (overlap_mode=False) prefers stable 1-class yolo even when yolo9 exists
+    # 2. Default overlap mode prioritizes YOLO 9 lớp for handheld/fanned notes.
     yolo_p.write_bytes(b"yolo")
     yolo9_p.write_bytes(b"yolo9")
     yolo9_p.with_suffix(".classes.json").write_text(json.dumps(["50000", "100000"]), encoding="utf-8")
     d_default = create_detector("auto", yolo_path=yolo_p, yolo9_path=yolo9_p)
-    assert isinstance(d_default, YoloNoteDetector) and d_default.multiclass is False
+    assert isinstance(d_default, YoloNoteDetector) and d_default.multiclass is True
 
-    # 3. overlap_mode=True prioritizes yolo9 when both .onnx and .classes.json exist
+    # 3. User can still explicitly switch back to the stable 1-class detector.
+    d_stable = create_detector("auto", overlap_mode=False, yolo_path=yolo_p, yolo9_path=yolo9_p)
+    assert isinstance(d_stable, YoloNoteDetector) and d_stable.multiclass is False
+
+    # 4. Explicit overlap_mode=True also prioritizes YOLO9.
     d_yolo9 = create_detector("auto", overlap_mode=True, yolo_path=yolo_p, yolo9_path=yolo9_p)
     assert isinstance(d_yolo9, YoloNoteDetector) and d_yolo9.multiclass is True
 
-    # 4. overlap_mode=True WITHOUT sidecar .classes.json falls back safely to 1-class yolo
+    # 5. overlap_mode=True WITHOUT sidecar .classes.json falls back safely to 1-class yolo
     yolo9_p.with_suffix(".classes.json").unlink()
     d_yolo_fb = create_detector("auto", overlap_mode=True, yolo_path=yolo_p, yolo9_path=yolo9_p)
     assert isinstance(d_yolo_fb, YoloNoteDetector) and d_yolo_fb.multiclass is False
 
-    # 5. Explicit yolo_path=missing must return ClassicNoteDetector even when global YOLO9_OVERLAP_PATH is ready
+    # 6. Explicit yolo_path=missing must return ClassicNoteDetector even when global YOLO9_OVERLAP_PATH is ready
     yolo9_p.with_suffix(".classes.json").write_text(json.dumps(["50000", "100000"]), encoding="utf-8")
     monkeypatch.setattr(config, "YOLO9_OVERLAP_PATH", yolo9_p)
     d_explicit_missing = create_detector("auto", overlap_mode=True, yolo_path=tmp_path / "missing.onnx")
@@ -668,6 +673,7 @@ def test_aggregator_tracks_three_overlapping_fanned_bills():
 
 
 def test_pipeline_smart_hybrid_routes_isolated_to_classifier_and_overlapped_to_yolo9(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "CROSSCHECK_OVERLAP", False)   # test này kiểm thiết kế 1 tầng gốc; đối chiếu 2 tầng có test riêng (test_handheld.py)
     classes = ["1000", "2000", "5000", "10000", "20000", "50000", "100000", "200000", "500000"]
     fake_onnx = tmp_path / "money_yolo9_overlap.onnx"
     fake_onnx.write_bytes(b"dummy")

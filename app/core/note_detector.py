@@ -77,6 +77,10 @@ class ClassicParams:
     texture_seeds: bool = True       # thêm ứng viên từ vùng NHIỀU HOA VĂN (tiền in dày chi tiết; ngón tay/hộp/màn hình trơn bị loại)
     texture_thresholds: tuple = (0.18, 0.28, 0.40)
     area_best: float = 0.30          # tờ chiếm tới tỉ lệ này vẫn được điểm tối đa; lớn hơn thì giảm dần (vật nền thường rất lớn)
+    face_guard: bool = True          # dò khuôn mặt (Haar kèm opencv): tứ giác nằm trong mặt bị phạt điểm + gắn cờ in_face
+    face_every: int = 5              # dò mặt mỗi N lần tìm toàn khung
+    face_overlap: float = 0.50       # tỉ lệ diện tích nằm trong khung mặt để tính là "trong mặt"
+    face_penalty: float = 0.20
 
     # --- tầng 2: tinh chỉnh góc ở độ phân giải gốc ---
     refine: bool = True
@@ -111,6 +115,7 @@ class NoteDetection:
     source: str = "classic"
     cls_id: int | None = None
     cls_name: str | None = None
+    in_face: float = 0.0                    # 0..1: tỉ lệ diện tích nằm trong khung khuôn mặt (nghi bắt nhầm trán/mắt; chỉ bộ tìm classic đo)
 
 
 class NoteDetector(Protocol):
@@ -191,10 +196,14 @@ class ClassicNoteDetector:
         self.last_info: dict = {}
         self._k3 = np.ones((3, 3), np.uint8)
         self._k5 = np.ones((5, 5), np.uint8)
+        self._face_cascade = self._load_face_cascade() if self.p.face_guard else None
         self.reset()
 
     def reset(self) -> None:
         """Quên các tờ đang theo dõi (gọi khi đổi nguồn ảnh / bắt đầu lượt mới)."""
+        self._faces: list[tuple[float, float, float, float]] = []   # khung mặt (khung gốc) của lần dò gần nhất
+        self._faces_work: list[np.ndarray] = []                     # cùng khung mặt dạng đa giác ở khung làm việc
+        self._full_count = 0
         self._prev: list[_Track] = []
         self._shape: tuple[int, int] | None = None
         self._since_full = 0
@@ -243,6 +252,8 @@ class ClassicNoteDetector:
 
         skin = self._skin                              # dùng lại mặt nạ da của lần tìm toàn khung gần nhất (khỏi co ảnh + đổi màu mỗi khung)
         dets = [self._make_detection(t.quad, t.score, skin, w, h, s) for t in tracks]
+        if self._faces:                                # tờ theo dõi trôi sang mặt cũng bị gắn cờ
+            dets = [self._flag_face(d) for d in dets]
         self.last_ms = (time.perf_counter() - t0) * 1000.0
         self.last_info = {"mode": "full" if run_full else "track", "n_tracked": len(tracks)}
         return dets
@@ -371,6 +382,8 @@ class ClassicNoteDetector:
         score += p.texture_weight * (texture - 0.5)   # hoa văn dày: cộng; mặt phẳng trơn: trừ
         if kind == "rect":
             score -= 0.05
+        if self._faces_work:
+            score -= p.face_penalty * self._face_frac(q)     # nằm trong mặt: nhiều khả năng là trán/mắt chứ không phải tờ
         return (q, score) if score >= p.min_score else None
 
     @staticmethod
@@ -428,6 +441,55 @@ class ClassicNoteDetector:
         return keep[: p.max_notes]
 
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------ khuôn mặt
+    @staticmethod
+    def _load_face_cascade():
+        try:
+            import os
+            path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+            if not os.path.exists(path):
+                return None
+            c = cv2.CascadeClassifier(path)
+            return None if c.empty() else c
+        except Exception:                                   # noqa: BLE001 - bản opencv không kèm cascade: bỏ qua bảo vệ mặt
+            return None
+
+    def _update_faces(self, work: np.ndarray, s: float) -> None:
+        self._faces, self._faces_work = [], []
+        if self._face_cascade is None:
+            return
+        gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+        min_side = max(24, int(0.12 * work.shape[1]))
+        for (x, y, fw, fh) in self._face_cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5,
+                                                                  minSize=(min_side, min_side)):
+            x0, y0, x1, y1 = x - 0.10 * fw, y - 0.25 * fh, x + 1.10 * fw, y + 1.05 * fh   # nới: trán + mắt + mũi + má
+            self._faces_work.append(np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float32))
+            self._faces.append((x0 / s, y0 / s, x1 / s, y1 / s))
+
+    def _face_frac(self, q_work: np.ndarray) -> float:
+        area = cv2.contourArea(q_work.astype(np.float32))
+        if area <= 0:
+            return 0.0
+        best = 0.0
+        for f in self._faces_work:
+            inter, _ = cv2.intersectConvexConvex(q_work.astype(np.float32), f)
+            best = max(best, float(inter) / area)
+        return min(1.0, best)
+
+    def _flag_face(self, d: NoteDetection) -> NoteDetection:
+        area = cv2.contourArea(d.corners.astype(np.float32))
+        if area <= 0:
+            return d
+        frac = 0.0
+        for (x0, y0, x1, y1) in self._faces:
+            f = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float32)
+            inter, _ = cv2.intersectConvexConvex(d.corners.astype(np.float32), f)
+            frac = max(frac, float(inter) / area)
+        if frac < self.p.face_overlap:
+            return d
+        return NoteDetection(d.box, d.corners, d.corner_conf, d.score, d.hand_contact, d.source, d.cls_id, d.cls_name,
+                             min(1.0, frac))
+
     def _skin_mask(self, work: np.ndarray) -> np.ndarray:
         ycc = cv2.cvtColor(work, cv2.COLOR_BGR2YCrCb)
         skin = cv2.inRange(ycc, (0, 133, 77), (255, 173, 127))
@@ -463,6 +525,9 @@ class ClassicNoteDetector:
         planes = self._planes(work)
         skin = self._skin = self._skin_mask(work)
         tex = self._texture_map(planes[0])
+        if p.face_guard and self._full_count % max(1, p.face_every) == 0:
+            self._update_faces(work, s)
+        self._full_count += 1
         scored = []
 
         def collect(pls, n_thr=None):
@@ -747,11 +812,18 @@ class YoloNoteDetector:
         self.last_info: dict = {}
 
         opts = ort.SessionOptions()
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.enable_mem_pattern = True
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         if config.ONNX_THREADS:
             opts.intra_op_num_threads = config.ONNX_THREADS
         avail = ort.get_available_providers()
-        default_prov = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in avail else ["CPUExecutionProvider"]
+        default_prov = ([ ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC",
+                                                       "do_copy_in_default_stream": True}),
+                          "CPUExecutionProvider"]
+                        if "CUDAExecutionProvider" in avail else ["CPUExecutionProvider"])
         self.session = ort.InferenceSession(str(self.model_path), sess_options=opts, providers=providers or default_prov)
+        self.active_providers = (self.session.get_providers() if hasattr(self.session, "get_providers") else [])
 
         inp = self.session.get_inputs()[0]
         self._input_name = inp.name

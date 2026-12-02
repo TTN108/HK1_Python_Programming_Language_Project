@@ -71,6 +71,7 @@ def _shift_detection(det: NoteDetection, dx: int, dy: int) -> NoteDetection:
         source=det.source,
         cls_id=det.cls_id,
         cls_name=det.cls_name,
+        in_face=det.in_face,
     )
 
 
@@ -105,14 +106,36 @@ def _yolo9_classify_result(label: str, score: float) -> ClassifyResult:
     )
 
 
-def _update_verdict(v: _Verdict, res: ClassifyResult, reasons: tuple[str, ...]) -> None:
+def _crosscheck(yres: ClassifyResult, cres: ClassifyResult) -> ClassifyResult:
+    """Đối chiếu nhãn YOLO9 (tờ chồng) với Classifier nhìn lại đúng khung đó.
+
+    - Classifier chắc là "không phải tiền" -> bác khung (bàn tay/áo/nền bị YOLO9 gán mệnh giá).
+    - Classifier chắc một mệnh giá KHÁC -> hạ thành "chưa chắc" (giữ nhãn YOLO làm gợi ý, KHÔNG cộng tiền).
+    - Còn lại giữ nguyên nhãn YOLO9 (crop tờ bị che thường làm Classifier kém tin cậy, không đủ để bác).
+    """
+    if cres.status == "not_money" and cres.confidence >= config.CROSSCHECK_NOT_MONEY_CONF:
+        return ClassifyResult(config.NOT_MONEY_CLASS, cres.confidence, "not_money", 0, (yres.label, yres.confidence),
+                              np.empty(0, dtype=np.float32))
+    if (cres.status == "ok" and cres.label != yres.label and cres.confidence >= config.CROSSCHECK_CONTRADICT_CONF
+            and yres.status == "ok"):
+        return ClassifyResult(yres.label, min(yres.confidence, 1.0 - cres.confidence), "uncertain", 0,
+                              (cres.label, cres.confidence), np.empty(0, dtype=np.float32))
+    return yres
+
+
+def _update_verdict(v: _Verdict, res: ClassifyResult, reasons: tuple[str, ...], note: NoteDetection | None = None) -> None:
     v.n += 1
     sure_not_money = (
         res.status == "not_money"
         and res.confidence >= config.HIDE_NOT_MONEY_CONF
         and not (res.runner_up[1] >= 0.25 and res.confidence < 0.70)
     )
+    if note is not None and note.in_face >= config.FACE_OVERLAP \
+            and not (res.status == "ok" and res.confidence >= config.FACE_MIN_CONF):
+        sure_not_money = True            # nằm trong KHUÔN MẶT: chỉ nhận khi Classifier rất chắc (tờ thật cầm sát mặt vẫn qua)
     v.nm = v.nm + 1 if sure_not_money else 0
+    if note is not None and note.source == "classic":      # bộ tìm classic sinh nhiều vật rác; YOLO có điểm tin cậy riêng nên không áp dụng
+        v.low = v.low + 1 if res.confidence < config.LOWCONF_HIDE else 0
     votable = not any(r in config.NO_VOTE_REASONS for r in reasons)   # khung bị bỏ phiếu thì không tính
     if res.status == "ok" and res.confidence >= config.SETTLE_CONF and votable:
         v.streak = v.streak + 1 if res.label == v.label else 1
@@ -151,13 +174,14 @@ class _Verdict:
     quad: np.ndarray
     n: int = 0              # số lần đã phân loại
     nm: int = 0             # số lần phân loại liền nhau cho kết quả "không phải tiền" (đủ chắc)
+    low: int = 0            # số lần liền Classifier không chắc là mệnh giá nào (chỉ bộ tìm classic)
     label: str = ""         # nhãn chắc chắn gần nhất
     streak: int = 0         # số lần liên tiếp cùng nhãn chắc chắn
     last: int = 0           # số thứ tự khung lần cuối thấy
 
     @property
     def rejected(self) -> bool:
-        return self.nm >= config.NOT_MONEY_CONFIRM
+        return self.nm >= config.NOT_MONEY_CONFIRM or self.low >= config.LOWCONF_CONFIRM
 
     @property
     def settled(self) -> bool:
@@ -292,13 +316,22 @@ class Pipeline:
             for i in range(len(notes))
         ]
         to_classify = []
+        yolo_pending: dict[int, ClassifyResult] = {}     # tờ chồng đang chờ Classifier đối chiếu nhãn YOLO9
         for i, (note, r, v) in enumerate(zip(notes, rects, verdicts)):
             if "too_small" in r.reasons:
                 continue
             if note.cls_name is not None and (overlapped[i] or self.classifier is None):
-                res = _yolo9_classify_result(note.cls_name, note.score)
-                results[i] = res
-                _update_verdict(v, res, r.reasons)
+                yres = _yolo9_classify_result(note.cls_name, note.score)
+                if config.CROSSCHECK_OVERLAP and self.classifier is not None:
+                    due = (regular and step % config.REJECT_RECHECK == 0) if v.rejected else (regular or v.n < config.FAST_START_CLASSIFY)
+                    if due:
+                        yolo_pending[i] = yres
+                        to_classify.append(i)
+                        continue
+                    if v.rejected:
+                        continue                          # đã bị bác: giữ ẩn, không để nhãn YOLO9 làm nó "sống lại" ở khung không kiểm tra
+                results[i] = yres
+                _update_verdict(v, yres, r.reasons, note)
                 continue
             if v.rejected:
                 due = regular and step % config.REJECT_RECHECK == 0
@@ -311,8 +344,14 @@ class Pipeline:
         if to_classify:
             out = self.classifier.predict_batch([rects[i].image for i in to_classify])
             for i, res in zip(to_classify, out):
+                if i in yolo_pending:
+                    res = _crosscheck(yolo_pending[i], res)
                 results[i] = res
-                _update_verdict(verdicts[i], res, rects[i].reasons)
+                _update_verdict(verdicts[i], res, rects[i].reasons, notes[i])
+            for i, yres in yolo_pending.items():          # Classifier không trả đủ kết quả: giữ nhãn YOLO9, không để tờ mất kết quả
+                if results[i] is None:
+                    results[i] = yres
+                    _update_verdict(verdicts[i], yres, rects[i].reasons, notes[i])
         t3 = time.perf_counter()
 
         keep = [i for i in range(len(notes))

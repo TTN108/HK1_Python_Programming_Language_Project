@@ -33,6 +33,9 @@ try:
     clf = CurrencyClassifier()
     clf.warmup()
     print(f"  [OK]   nạp được mô hình, {len(clf.classes)} lớp: {clf.classes}")
+    print(f"  ONNX providers: {clf.active_providers or 'không truy vấn được'}")
+    if "CUDAExecutionProvider" not in clf.active_providers:
+        print("  [CẢNH BÁO] CUDAExecutionProvider chưa hoạt động; mô hình đang fallback CPU.")
 except Exception as exc:  # noqa: BLE001
     ok = False
     print(f"  [LỖI]  {type(exc).__name__}: {exc}")

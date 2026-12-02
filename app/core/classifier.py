@@ -72,11 +72,19 @@ class CurrencyClassifier:
         self._check_classes()
 
         opts = ort.SessionOptions()
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.enable_mem_pattern = True
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         if config.ONNX_THREADS:
             opts.intra_op_num_threads = config.ONNX_THREADS
-        self.session = ort.InferenceSession(
-            str(self.model_path), sess_options=opts, providers=list(providers or self._pick_providers())
-        )
+        selected = list(providers or self._pick_providers())
+        # Heuristic giảm chi phí chọn thuật toán convolution lúc khởi động CUDA.
+        if providers is None and selected and selected[0] == "CUDAExecutionProvider":
+            selected = [("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC",
+                                                     "do_copy_in_default_stream": True}),
+                        "CPUExecutionProvider"]
+        self.session = ort.InferenceSession(str(self.model_path), sess_options=opts, providers=selected)
+        self.active_providers = (self.session.get_providers() if hasattr(self.session, "get_providers") else [])
 
         inp = self.session.get_inputs()[0]
         self._input_name = inp.name

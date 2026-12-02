@@ -65,7 +65,7 @@ def draw_tracks(img: np.ndarray, state: FrameState, scale: float = 1.0) -> np.nd
         for x, y in pts:
             cv2.circle(img, (int(x), int(y)), thick + 2, color, -1, cv2.LINE_AA)
 
-        text = f"#{v.id}  {_label_text(v)}"
+        text = f"#{v.id}  {_label_text(v)}" + {"held": "  [tay]", "covered": "  [bi che]"}.get(v.presence, "")
         (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, fscale, 2)
         x0 = int(np.clip(pts[:, 0].min(), 0, max(w - tw - 12, 0)))
         y0 = int(pts[:, 1].min()) - 6

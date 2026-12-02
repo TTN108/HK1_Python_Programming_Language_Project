@@ -20,6 +20,12 @@ HINT_UNSURE_ONLY = "⚠ Chưa chắc mệnh giá — đưa gần camera hơn ho�
 LIST_TITLE = "Chi tiết từng tờ"
 LIST_EMPTY = "Chưa phát hiện tờ tiền nào"
 LOST_SUFFIX = " · mất dấu"
+PRESENCE_TEXT = {                    # tờ còn hay đã bỏ ra (xem TrackView.presence)
+    "held": " · đang cầm",
+    "placed": " · đặt yên",
+    "covered": " · bị che, vẫn còn",
+    "lost": "",                      # mất dấu chưa rõ: đã có LOST_SUFFIX
+}
 
 STATUS_TEXT = {
     "stable": "Đã xác nhận",

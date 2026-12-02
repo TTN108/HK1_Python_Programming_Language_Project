@@ -61,11 +61,11 @@ YOLO_INPUT_SIZE = 640
 YOLO_CONF = 0.22             # hạ nhẹ để bắt nhạy tờ cầm xa/gấp nhỏ (tầng 2 Classifier v2 đã lọc nền 99.6%)
 YOLO_IOU = 0.45
 YOLO9_OVERLAP_PATH = MODELS_DIR / "money_yolo9_overlap.onnx"
-OVERLAP_MODE_DEFAULT = False  # mặc định chạy v2 ổn định (2 tầng YOLO + Classifier); bật thử nghiệm tiền chồng trên UI khi cần
-YOLO9_CONF = 0.30
+OVERLAP_MODE_DEFAULT = True   # mặc định dùng YOLO 9 lớp cho cảnh cầm chồng/xòe; có thể tắt trên UI để quay lại chế độ chuẩn
+YOLO9_CONF = 0.25             # hạ nhẹ để giữ ứng viên tờ bị che một phần; Aggregator vẫn yêu cầu nhiều phiếu ổn định
 YOLO9_OK_CONF = 0.40          # cân bằng nhạy tờ kẹp giữa quạt 3 tờ + lọc ổn định qua Aggregator (MIN_VOTES=3)
-YOLO9_IOU = 0.38              # siết NMS cùng mệnh giá để chống đúp 2 khung khi gấp xéo / lồng khung
-YOLO9_SAME_CLASS_IOS = 0.68   # loại hộp nhỏ cùng mệnh giá nằm lọt trong hộp lớn (IoS = inter / min_area)
+YOLO9_IOU = 0.55              # NMS thoáng hơn để không loại mất hai tờ cùng mệnh giá đang chồng một phần
+YOLO9_SAME_CLASS_IOS = 0.90   # chỉ loại hộp gần như trùng/lồng hoàn toàn; tránh xoá tờ nhỏ lộ ra trong xấp tiền
 YOLO9_CROSS_CLASS_IOU = 0.46  # loại trùng khác mệnh giá trên cùng 1 tờ (vừa trên max IoU thực tế 0.456, chặn đúp 5k+500k)
 YOLO9_OVERLAP_IOU = 0.05      # IoU >= 0.05 với tờ khác -> dùng YOLO9 1 tầng trực tiếp; tờ đứng riêng -> dùng Classifier v2 (0% FP nền, 92.9% tiền lẻ)
 
@@ -90,6 +90,18 @@ HIDE_NOT_MONEY = True       # ẩn vật bị xác nhận "khong_phai_tien" (b�
 HIDE_NOT_MONEY_CONF = 0.55  # hạ ngưỡng để lọc được nền/áo/giá đồ (thực nghiệm 0.49-0.61), vẫn giữ kẹp chống ẩn nhầm trong pipeline
 NOT_MONEY_CONFIRM = 2       # số lần phân loại liên tiếp chắc chắn là "không phải tiền" mới ẩn (tránh ẩn nhầm tờ thật vì một khung xấu)
 REJECT_RECHECK = 4          # vật đã ẩn chỉ được kiểm tra lại mỗi N lượt phân loại (đỡ tốn thời gian)
+
+# --- Cầm nhiều tờ trên tay: đối chiếu 2 tầng + chặn vật bắt nhầm (xem docs/HANDHELD_FIX.md) ---
+# Đo trên 3 ảnh webcam thật cầm 2-3 tờ 10.000: YOLO9 khoanh CẢ NẮM TIỀN thành 1 khung và gán sai mệnh giá (200000/50000), khung bàn tay
+# bị gán "50000" @0.75. Tờ ĐỨNG RIÊNG đã đi qua Classifier (bác được khung bàn tay); riêng tờ CHỒNG nhau trước đây tin nhãn YOLO9
+# hoàn toàn, nên có thể đếm sai. Đối chiếu bên dưới thêm một lớp bảo vệ cho trường hợp đó (đếm sai tệ hơn là báo "chưa chắc").
+CROSSCHECK_OVERLAP = True           # tờ chồng/xoè (dùng nhãn YOLO9): cho Classifier nhìn lại khung đó và đối chiếu
+CROSSCHECK_NOT_MONEY_CONF = 0.85    # Classifier chắc >= mức này là "không phải tiền" -> bác khung YOLO9 (bàn tay, áo, nền...)
+CROSSCHECK_CONTRADICT_CONF = 0.80   # Classifier chắc >= mức này một mệnh giá KHÁC YOLO9 -> hạ thành "chưa chắc" (không cộng tiền)
+FACE_OVERLAP = 0.50                 # tỉ lệ diện tích tờ nằm trong khung mặt để tính là "trong mặt" (bộ tìm classic)
+FACE_MIN_CONF = 0.92                # tờ nằm TRONG khuôn mặt (bộ tìm classic) chỉ được nhận khi Classifier chắc >= mức này
+LOWCONF_HIDE = 0.45                 # (chỉ bộ tìm classic) độ tin cậy cao nhất của Classifier thấp hơn mức này ...
+LOWCONF_CONFIRM = 6                 # ... liên tiếp chừng này lần phân loại -> vật không giống tờ tiền nào, ẩn (tự hiện lại nếu tốt lên)
 
 # ----------------------------------------------------------------------------
 # Số tờ mỗi lượt
@@ -119,8 +131,8 @@ CONF_THRESHOLD = 0.70           # dưới ngưỡng -> status "uncertain" (tham 
 CONFUSABLE_COLOR_PAIRS = (frozenset({"10000", "200000"}), frozenset({"20000", "500000"}))
 CONFUSABLE_MIN_CONF = 0.82      # siết ngưỡng cho cặp cùng màu (10k<->200k, 20k<->500k) tránh chốt sai khi gấp
 CONFUSABLE_MIN_MARGIN = 0.20    # hiệu xác suất tối thiểu giữa top-1 và top-2 khi rơi vào cặp cùng màu
-USE_TTA = True                  # chạy thêm lượt xoay 180° khi kết quả đầu < TTA_SKIP_CONF (0.90)
-TTA_SKIP_CONF = 0.90            # kết quả đầu >= ngưỡng này thì bỏ qua lượt xoay (nhanh gần gấp đôi)
+USE_TTA = True                  # chạy thêm lượt xoay 180° khi kết quả đầu < TTA_SKIP_CONF (0.85)
+TTA_SKIP_CONF = 0.85            # cân bằng: bỏ lượt xoay khi dự đoán đã khá chắc, vẫn TTA cho ảnh khó
 ONNX_THREADS = max(1, min(4, (os.cpu_count() or 4) // 2))   # chừa nhân CPU cho camera/giao diện/bộ tìm tờ; 0 = mặc định của onnxruntime
 
 # Mệnh giá mặc định (đồng). Thêm bớt cho khớp mô hình đã train.
@@ -193,6 +205,15 @@ UNSURE_STABLE_FRAMES = 16    # có tờ chưa chắc: chờ lâu hơn rồi vẫ
 LOG_ZERO_TURNS = False       # False = không tự spam lượt rác 0 đ vào nhật ký (chỉ ghi khi có ít nhất 1 tờ hợp lệ)
 RELEASE_FRAMES = 15          # không thấy tờ nào chừng này khung -> hết lượt (bỏ luôn các track còn giữ)
 PRESENT_GRACE_FRAMES = 3     # tờ chớp tắt (mất) tới chừng này khung vẫn coi là còn trong lượt
+
+# Tờ CÒN hay ĐÃ BỎ RA: tờ đang mất dấu được kiểm tra bằng ẢNH (so ảnh thu nhỏ lúc còn thấy với đúng vùng đó ở khung mới)
+PRESENCE_CHECK = True       # tắt = quay về cách cũ (chỉ đếm khung mất)
+PRESENT_NCC = 0.55          # tương quan chuẩn hoá >= mức này: tờ VẪN Ở ĐÓ (bị ngón tay che / bộ tìm chớp tắt) -> giữ, vẫn cộng tiền
+GONE_NCC = 0.35             # < mức này: vùng đó đã đổi (tay rút tờ đi / tờ bị bỏ ra) -> đếm khung "đã bỏ"
+GONE_FRAMES = 4             # mất dấu + ảnh không còn khớp chừng này khung liên tiếp -> tờ ĐÃ BỎ RA, xoá khỏi tổng ngay
+HELD_CONTACT = 0.12         # tỉ lệ vùng da quanh tờ trên mức này (hoặc tờ đang chuyển động) -> coi là đang CẦM
+HELD_MOTION_PX = 3.0        # tâm tờ dịch hơn chừng này px/khung -> coi là đang cầm/di chuyển
+LOCK_REMATCH_CONF = 0.50    # ghép lại tờ đã khoá vào vật mới: bỏ qua nếu Classifier chắc >= mức này mà KHÁC nhãn đã khoá
 SNAPSHOT_QUALITY = 90        # chất lượng ảnh chụp mỗi lượt (JPEG)
 AUDIT_LOG_PATH = OUTPUT_DIR / "nhat_ky_thu_ngan.jsonl"   # nhật ký: mỗi dòng một lượt (chỉ ghi thêm)
 MANAGER_PIN = ""             # mã quản lý để mở cửa sổ Nhật ký ("" = không hỏi mã)
